@@ -1,9 +1,13 @@
+import { readProjectFile } from './readProjectFile'
+import { getModelSource, usesImportedImage } from './projectAssetSources'
+import { assertZipArchiveBounds, ZIP_ARCHIVE_BOUNDS } from './zipArchiveBounds'
 import * as THREE from 'three'
 import JSZip from 'jszip'
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js'
 import {
   cloneMenuLayout,
   cloneMenuRowBreaks,
+  MENU_STORAGE_KEY,
   type MenuLayout,
   type MenuRowBreaks
 } from '../config/toolbarMenu'
@@ -32,13 +36,31 @@ import {
 import {
   collectProjectOwnedSceneRoots,
   commitSceneObjectSwap,
-  discardStagedSceneRoots
+  discardStagedSceneRoots,
+  disposeDetachedSceneRoots,
+  ProjectScenePreservedError
 } from './projectAtomicLoad'
+import { replaceFileAtomically } from './atomicFileWrite'
 import {
   JsonBoundsError,
   PROJECT_JSON_BOUNDS,
-  parseJsonBounded
+  parseJsonBounded,
+  assertJsonStructureBounds
 } from './safeJsonParse'
+import {
+  MODEL_FILE_INPUT_ACCEPT,
+  MODEL_FILE_PICKER_ACCEPT
+} from '../config/modelCapabilities'
+import { markProjectSaved } from './projectDirtyState'
+import {
+  announceHotspotProjectRestore,
+  HOTSPOTS_STORAGE_KEY,
+  normalizeRestoredHotspotProjectState
+} from './hotspotProjectState'
+import {
+  collectModelAttributions,
+  formatModelAttributionNotice
+} from './modelAttribution'
 
 /**
  * Global File Registry - Tracks original File objects for project save/load
@@ -49,14 +71,16 @@ class FileRegistry {
   private modelFiles = new Map<string, File>() // fileName -> File
   private textureFiles = new Map<string, File>() // textureName -> File
   private hdrFiles = new Map<string, File>() // hdrName -> File
+  private modelFileUrls = new Map<string, string>() // fileName -> restorable URL
 
   /**
    * Register a model file when it's loaded
    * Also registers by filename only (without path) for flexible lookup
    */
-  registerModelFile(fileName: string, file: File): void {
+  registerModelFile(fileName: string, file: File, exact = false): void {
     // Register with full filename (may include path)
     this.modelFiles.set(fileName, file)
+    if (exact) return
     
     // Also register with just the filename (without path) for flexible lookup
     const fileNameOnly = fileName.split('/').pop()?.split('\\').pop() || fileName
@@ -87,7 +111,8 @@ class FileRegistry {
    * Get a registered model file
    * Supports exact match and filename-only match (handles path variations)
    */
-  getModelFile(fileName: string): File | undefined {
+  getModelFile(fileName: string, exact = false): File | undefined {
+    if (exact) return this.modelFiles.get(fileName)
     // First try exact match
     let file = this.modelFiles.get(fileName)
     if (file) return file
@@ -143,6 +168,35 @@ class FileRegistry {
     return new Map(this.hdrFiles)
   }
 
+  registerModelFileUrl(fileName: string, url: string): void {
+    this.modelFileUrls.set(fileName, url)
+  }
+
+  getModelFileUrl(fileName: string): string | undefined {
+    return this.modelFileUrls.get(fileName)
+  }
+
+  captureState(): {
+    modelFiles: Map<string, File>
+    textureFiles: Map<string, File>
+    hdrFiles: Map<string, File>
+    modelFileUrls: Map<string, string>
+  } {
+    return {
+      modelFiles: new Map(this.modelFiles),
+      textureFiles: new Map(this.textureFiles),
+      hdrFiles: new Map(this.hdrFiles),
+      modelFileUrls: new Map(this.modelFileUrls)
+    }
+  }
+
+  restoreState(state: ReturnType<FileRegistry['captureState']>): void {
+    this.modelFiles = new Map(state.modelFiles)
+    this.textureFiles = new Map(state.textureFiles)
+    this.hdrFiles = new Map(state.hdrFiles)
+    this.modelFileUrls = new Map(state.modelFileUrls)
+  }
+
   /**
    * Clear all registered files
    */
@@ -150,6 +204,7 @@ class FileRegistry {
     this.modelFiles.clear()
     this.textureFiles.clear()
     this.hdrFiles.clear()
+    this.modelFileUrls.clear()
     console.log('[FileRegistry] Cleared all registered files')
   }
 
@@ -178,6 +233,7 @@ type HdrSerialized =
   | null
 
 export interface SavedMaterial {
+  textureSettings?: Partial<Record<typeof textureSlots[number], ReturnType<typeof textureSettings>>>
   type: string
   color?: string
   emissive?: string
@@ -234,6 +290,7 @@ export interface SavedSceneObject {
   fileUrl?: string
   fileData?: string // Base64 encoded file data
   /** DATA-1: Stable per-occurrence id (distinct from asset fileName). */
+  assetId?: string
   instanceId?: string
   // For primitives
   primitiveType?: 'box' | 'sphere' | 'plane' | 'cone' | 'cylinder' | 'torus' | 'tetrahedron' | 'octahedron'
@@ -498,6 +555,9 @@ export interface SavedProject {
     }>
     textureMergeMappings?: Map<string, string> // Map<textureNameToMerge, canonicalTextureName>
     modelFiles?: Array<{
+      assetId?: string
+      dependencyOf?: string
+      archivePath?: string
       fileName: string
       fileUrl?: string
       fileData?: string // Base64 encoded file data
@@ -515,6 +575,19 @@ const arrayBufferToBase64 = (buffer: ArrayBuffer): string => {
     binary += String.fromCharCode(bytes[i])
   }
   return btoa(binary)
+}
+
+/** Exact decoded byte count for padded or unpadded base64 text. */
+export const getBase64DecodedByteLength = (base64: string): number => {
+  const cleanBase64 = base64.trim().replace(/\s/g, '')
+  if (cleanBase64.length === 0) return 0
+
+  const padding = cleanBase64.endsWith('==')
+    ? 2
+    : cleanBase64.endsWith('=')
+      ? 1
+      : 0
+  return Math.max(0, Math.floor((cleanBase64.length * 3) / 4) - padding)
 }
 
 const base64ToArrayBuffer = (base64: string): ArrayBuffer => {
@@ -551,16 +624,29 @@ const yieldToBrowser = (): Promise<void> => {
   })
 }
 
-// Global counter for texture serialization (to prevent excessive serialization)
-let textureSerializationCount = 0
-const MAX_TEXTURES_TO_SERIALIZE = 500 // Limit to prevent freezing on very large projects
+const textureSlots = [
+    'map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap',
+    'bumpMap', 'displacementMap', 'alphaMap', 'lightMap', 'clearcoatMap',
+    'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap',
+    'sheenRoughnessMap', 'transmissionMap', 'thicknessMap', 'specularMap',
+    'specularIntensityMap', 'specularColorMap'
+  ] as const
+
+function textureSettings(texture: THREE.Texture) {
+  return {
+    id: texture.uuid, flipY: texture.flipY, colorSpace: texture.colorSpace, channel: texture.channel,
+    wrapS: texture.wrapS, wrapT: texture.wrapT, repeat: texture.repeat.toArray(),
+    offset: texture.offset.toArray(), center: texture.center.toArray(), rotation: texture.rotation,
+    magFilter: texture.magFilter, minFilter: texture.minFilter, anisotropy: texture.anisotropy,
+    matrixAutoUpdate: texture.matrixAutoUpdate, matrix: texture.matrix.toArray()
+  }
+}
 
 // Serialize material properties
 const serializeMaterial = async (
   material: THREE.Material, 
-  skipTextures: boolean = false,
-  textureFilesInModelFiles: Set<string> = new Set(),
-  onProgress?: (current: number, total: number) => void
+  node: THREE.Object3D,
+  materialIndex: number
 ): Promise<SavedMaterial> => {
   const saved: SavedMaterial = {
     type: material.type
@@ -612,278 +698,241 @@ const serializeMaterial = async (
     }
   }
 
-  // Skip texture serialization if requested or if we've already serialized too many
-  if (skipTextures || textureSerializationCount >= MAX_TEXTURES_TO_SERIALIZE) {
-    if (textureSerializationCount >= MAX_TEXTURES_TO_SERIALIZE) {
-      console.warn(`[ProjectPersistence] Skipping texture serialization: reached limit of ${MAX_TEXTURES_TO_SERIALIZE} textures`)
+  saved.textureSettings = {}
+  for (const slot of textureSlots) {
+    const texture = (material as any)[slot] as THREE.Texture | undefined
+    if (!texture?.isTexture) continue
+    saved.textureSettings[slot] = textureSettings(texture)
+    if (usesImportedImage(node, materialIndex, slot, texture)) {
+      saved[slot] = 'source'
+      continue
     }
-    return saved
-  }
-
-  // Serialize ALL texture maps (not just map)
-  const textureProperties = [
-    'map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap',
-    'bumpMap', 'displacementMap', 'alphaMap', 'lightMap', 'clearcoatMap',
-    'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap',
-    'sheenRoughnessMap', 'transmissionMap', 'thicknessMap', 'specularMap',
-    'specularIntensityMap', 'specularColorMap'
-  ]
-
-  // Maximum texture dimensions to serialize (to prevent memory issues)
-  const MAX_TEXTURE_DIMENSION = 4096
-  const MAX_TEXTURE_PIXELS = MAX_TEXTURE_DIMENSION * MAX_TEXTURE_DIMENSION
-
-  // Count textures to serialize for progress tracking
-  let texturesToSerialize = 0
-  let texturesSerialized = 0
-  
-  // First pass: count textures that need serialization
-  for (const prop of textureProperties) {
-    if (prop in material && (material as any)[prop]) {
-      const texture = (material as any)[prop] as THREE.Texture
-      if (texture && texture.image) {
-        // Check if texture is already in modelFiles (skip if so)
-        let textureFileName: string | null = null
-        if (texture.image && (texture.image as any).src) {
-          const src = (texture.image as any).src
-          if (typeof src === 'string') {
-            const urlParts = src.split('/')
-            textureFileName = urlParts[urlParts.length - 1]?.split('?')[0] || null
-          }
-        }
-        
-        // Skip if already in modelFiles
-        if (textureFileName && textureFilesInModelFiles.has(textureFileName.toLowerCase())) {
-          continue
-        }
-        
-        texturesToSerialize++
-      }
+    const image = texture.image as (HTMLImageElement & { data?: Uint8Array }) | undefined
+    if (!image?.width || !image.height) throw new Error('Texture is not ready to save: ' + slot)
+    const canvas = document.createElement('canvas')
+    canvas.width = image.width
+    canvas.height = image.height
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('Could not save texture: ' + slot)
+    if (image.data instanceof Uint8Array && image.data.length === image.width * image.height * 4) {
+      context.putImageData(new ImageData(new Uint8ClampedArray(image.data), image.width, image.height), 0, 0)
+    } else {
+      context.drawImage(image, 0, 0)
     }
+    saved[slot] = canvas.toDataURL('image/png')
   }
-
-  for (const prop of textureProperties) {
-    if (prop in material && (material as any)[prop]) {
-      const texture = (material as any)[prop] as THREE.Texture
-      if (texture && texture.image) {
-      try {
-        // Try to get image data
-        const canvas = document.createElement('canvas')
-        const ctx = canvas.getContext('2d')
-          
-          // Verify context is valid and has drawImage method
-          if (!ctx) {
-            console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: failed to get 2d context`)
-            continue
-          }
-          
-          // Double-check that drawImage exists and is a function
-          if (typeof ctx.drawImage !== 'function') {
-            console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: drawImage is not a function`)
-            continue
-          }
-          
-          if (texture.image) {
-            const img = texture.image
-            
-            // Check if image is directly drawable
-            let drawableImage: CanvasImageSource | null = null
-            let imgWidth = 256
-            let imgHeight = 256
-            let canDraw = false
-            
-            if (img instanceof HTMLImageElement) {
-              // For HTMLImageElement, ensure it's loaded and not cross-origin
-              if (!img.complete) {
-                console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: image not loaded`)
-                continue
-              }
-              
-              // Check for cross-origin issues by trying to access naturalWidth
-              try {
-                const testWidth = img.naturalWidth || img.width
-                const testHeight = img.naturalHeight || img.height
-                if (testWidth === 0 || testHeight === 0) {
-                  console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: image has zero dimensions`)
-                  continue
-                }
-                // If we can read dimensions, we can likely draw it
-                canDraw = true
-                drawableImage = img
-                imgWidth = testWidth
-                imgHeight = testHeight
-              } catch (crossOriginError) {
-                console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: cross-origin image cannot be serialized`)
-                continue
-              }
-            } else if (img instanceof HTMLCanvasElement) {
-              canDraw = true
-              drawableImage = img
-              imgWidth = img.width || 256
-              imgHeight = img.height || 256
-            } else if (img instanceof ImageBitmap) {
-              canDraw = true
-              drawableImage = img
-              imgWidth = img.width || 256
-              imgHeight = img.height || 256
-            } else if (img instanceof OffscreenCanvas) {
-              // OffscreenCanvas cannot be directly drawn, skip it
-              console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: OffscreenCanvas not supported in this context`)
-              continue
-            } else if (img instanceof ImageData) {
-              // Convert ImageData to canvas
-              const tempCanvas = document.createElement('canvas')
-              tempCanvas.width = img.width
-              tempCanvas.height = img.height
-              const tempCtx = tempCanvas.getContext('2d')
-              if (tempCtx && typeof tempCtx.putImageData === 'function') {
-                try {
-                  tempCtx.putImageData(img, 0, 0)
-                  canDraw = true
-                  drawableImage = tempCanvas
-                  imgWidth = img.width
-                  imgHeight = img.height
-                } catch (putError) {
-                  console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: failed to put ImageData to canvas`, putError)
-                  continue
-                }
-              } else {
-                console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: failed to create temp canvas for ImageData`)
-                continue
-              }
-            } else if (img && typeof img === 'object' && 'width' in img && 'height' in img) {
-              // Try to use the image directly if it has width/height
-              // This handles cases like VideoFrame or other image-like objects
-              const testWidth = (img as any).width
-              const testHeight = (img as any).height
-              if (testWidth > 0 && testHeight > 0) {
-                try {
-                  // Test if it's drawable by attempting a type check
-                  drawableImage = img as CanvasImageSource
-                  imgWidth = testWidth
-                  imgHeight = testHeight
-                  canDraw = true
-                } catch (castError) {
-                  console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: unsupported image type`, img.constructor?.name || typeof img)
-                  continue
-                }
-              } else {
-                console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: invalid dimensions`)
-                continue
-              }
-            } else {
-              // Unknown image type, skip
-              console.warn(`[ProjectPersistence] Cannot serialize texture ${prop}: unknown image type`, img.constructor?.name || typeof img)
-              continue
-            }
-            
-            // Draw the image to canvas if we have a valid drawable image
-            if (canDraw && drawableImage && imgWidth > 0 && imgHeight > 0) {
-              // Skip very large textures to prevent memory issues
-              const totalPixels = imgWidth * imgHeight
-              if (imgWidth > MAX_TEXTURE_DIMENSION || imgHeight > MAX_TEXTURE_DIMENSION || totalPixels > MAX_TEXTURE_PIXELS) {
-                console.warn(`[ProjectPersistence] Skipping texture ${prop}: too large (${imgWidth}x${imgHeight}, max ${MAX_TEXTURE_DIMENSION}x${MAX_TEXTURE_DIMENSION})`)
-                continue
-              }
-              
-              try {
-                // Set canvas dimensions
-                canvas.width = imgWidth
-                canvas.height = imgHeight
-                
-                // Clear canvas first
-                ctx.clearRect(0, 0, imgWidth, imgHeight)
-                
-                // Attempt to draw the image - wrap in try-catch for safety
-                try {
-                  ctx.drawImage(drawableImage, 0, 0, imgWidth, imgHeight)
-                  
-                  // CRITICAL: Always save textures that are on materials, even if they're in modelFiles
-                  // This ensures texture modifications (repeat, offset, rotation, brightness, etc.) are preserved
-                  // The modelFiles contain original textures, but material textures may have been modified by the user
-                  
-                  // Check if texture has been modified (non-default repeat, offset, rotation, or is a canvas)
-                  const isModified = texture.repeat.x !== 1 || texture.repeat.y !== 1 ||
-                                    texture.offset.x !== 0 || texture.offset.y !== 0 ||
-                                    texture.rotation !== 0 ||
-                                    texture.image instanceof HTMLCanvasElement ||
-                                    (texture.image && (texture.image as any).tagName === 'CANVAS')
-                  
-                  // If texture is modified OR if it's a canvas (user-created/modified), always save it
-                  // Otherwise, check if we can use a reference (only for unmodified textures)
-                  let textureFileName: string | null = null
-                  if (!isModified && texture.image && (texture.image as any).src) {
-                    const src = (texture.image as any).src
-                    if (typeof src === 'string' && !src.startsWith('data:') && !src.startsWith('blob:')) {
-                      // Extract filename from URL or path
-                      const urlParts = src.split('/')
-                      textureFileName = urlParts[urlParts.length - 1]?.split('?')[0] || null
-                    }
-                  }
-                  
-                  // Only use reference for unmodified textures that are in modelFiles
-                  // Modified textures must always be saved to preserve user changes
-                  if (!isModified && textureFileName && textureFilesInModelFiles.has(textureFileName.toLowerCase())) {
-                    // Save a reference instead of embedding (only for unmodified textures)
-                    (saved as any)[prop] = `texture:${textureFileName}` // Reference format
-                    continue
-                  }
-                  
-                  // For modified textures or textures not in modelFiles, always serialize the actual texture data
-                  
-                  // OPTIMIZED: Use JPEG for non-alpha textures to reduce size (much smaller than PNG)
-                  // Check if texture has alpha channel by checking if material uses transparency
-                  const hasAlpha = material.transparent || (material.opacity !== undefined && material.opacity < 1.0)
-                  const format = hasAlpha ? 'image/png' : 'image/jpeg'
-                  const quality = hasAlpha ? undefined : 0.75 // Reduced JPEG quality (0.75 = smaller file, still good quality)
-                  
-                  // Convert to data URL with optimized format
-                  const dataUrl = format === 'image/jpeg' 
-                    ? canvas.toDataURL('image/jpeg', quality)
-                    : canvas.toDataURL('image/png')
-                  
-                  if (dataUrl && dataUrl !== 'data:,') {
-                    (saved as any)[prop] = dataUrl
-                    textureSerializationCount++
-                    texturesSerialized++
-                    
-                    // Update progress every 10 textures or every 50 total
-                    if (texturesSerialized % 10 === 0 || textureSerializationCount % 50 === 0) {
-                      if (onProgress && texturesToSerialize > 0) {
-                        onProgress(texturesSerialized, texturesToSerialize)
-                      }
-                    if (textureSerializationCount % 50 === 0) {
-                      console.log(`[ProjectPersistence] Serialized ${textureSerializationCount} textures...`)
-                      }
-                    }
-                  } else {
-                    console.warn(`[ProjectPersistence] Failed to serialize texture ${prop}: empty data URL`)
-                  }
-                } catch (drawError) {
-                  // This is the specific error we're trying to catch
-                  console.warn(`[ProjectPersistence] Failed to draw image for texture ${prop}:`, drawError)
-                  // Continue to next texture instead of failing completely
-                }
-              } catch (canvasError) {
-                console.warn(`[ProjectPersistence] Failed to serialize texture ${prop} to canvas:`, canvasError)
-              }
-              
-              // Yield to browser after each texture to prevent blocking
-              // Yield more frequently for large textures
-              if (texturesSerialized % 5 === 0) {
-              await yieldToBrowser()
-              }
-            }
-        }
-      } catch (e) {
-        // If texture serialization fails, just skip it
-          console.warn(`[ProjectPersistence] Failed to serialize texture ${prop}:`, e)
-        }
-      }
-    }
-  }
-
   return saved
+}
+
+type SerializablePrimitiveType = NonNullable<SavedSceneObject['primitiveType']>
+
+const SERIALIZABLE_PRIMITIVE_TYPES = new Set<SerializablePrimitiveType>([
+  'box',
+  'sphere',
+  'plane',
+  'cone',
+  'cylinder',
+  'torus',
+  'tetrahedron',
+  'octahedron'
+])
+
+const normalizePrimitiveType = (value: unknown): SerializablePrimitiveType | null => {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase() as SerializablePrimitiveType
+  return SERIALIZABLE_PRIMITIVE_TYPES.has(normalized) ? normalized : null
+}
+
+/**
+ * Primitive names were the original persistence discriminator. Newer objects also carry
+ * userData.isPrimitive/primitiveType, which keeps renamed authored primitives restorable.
+ */
+const getSerializablePrimitiveType = (obj: THREE.Object3D): SerializablePrimitiveType | null => {
+  if (!(obj instanceof THREE.Mesh) || !obj.geometry) return null
+
+  if (obj.userData.isPrimitive === true) {
+    const explicitType = normalizePrimitiveType(obj.userData.primitiveType)
+    if (explicitType) return explicitType
+  }
+
+  const nameMatch = obj.name.match(
+    /^(Box|Sphere|Plane|Cone|Cylinder|Torus|Tetrahedron|Octahedron)(?:\s|$)/i
+  )
+  return normalizePrimitiveType(nameMatch?.[1])
+}
+
+type SavedPolygonVertex = NonNullable<SavedSceneObject['polygonVertices']>[number]
+
+const toSavedPolygonVertex = (value: unknown): SavedPolygonVertex | null => {
+  if (!value || typeof value !== 'object') return null
+  const candidate = value as { x?: unknown; y?: unknown; z?: unknown }
+  if (
+    typeof candidate.x !== 'number' ||
+    typeof candidate.y !== 'number' ||
+    typeof candidate.z !== 'number' ||
+    !Number.isFinite(candidate.x) ||
+    !Number.isFinite(candidate.y) ||
+    !Number.isFinite(candidate.z)
+  ) {
+    return null
+  }
+  return { x: candidate.x, y: candidate.y, z: candidate.z }
+}
+
+const getPolygonFillMesh = (obj: THREE.Object3D): THREE.Mesh | null => {
+  let firstMesh: THREE.Mesh | null = null
+  let namedFillMesh: THREE.Mesh | null = null
+  obj.traverse((candidate) => {
+    if (!(candidate instanceof THREE.Mesh)) return
+    firstMesh ||= candidate
+    if (!namedFillMesh && candidate.name === 'Polygon Fill') {
+      namedFillMesh = candidate
+    }
+  })
+  return namedFillMesh || firstMesh
+}
+
+/**
+ * PolygonDrawingPanel historically did not copy its authored points to userData.vertices.
+ * Recover them from the fill mesh so those real user objects are not discarded by the
+ * typed top-level filter. Returned coordinates are local to the polygon root, matching
+ * restoreSceneObject's transform handling.
+ */
+const getSerializablePolygonVertices = (
+  obj: THREE.Object3D
+): SavedSceneObject['polygonVertices'] | null => {
+  if (obj.userData.isPolygon !== true) return null
+
+  if (Array.isArray(obj.userData.vertices)) {
+    const vertices = obj.userData.vertices
+      .map(toSavedPolygonVertex)
+      .filter((vertex): vertex is SavedPolygonVertex => vertex !== null)
+    if (vertices.length >= 3) return vertices
+  }
+
+  const fillMesh = getPolygonFillMesh(obj)
+  const position = fillMesh?.geometry?.getAttribute('position')
+  if (!fillMesh || !position || position.itemSize < 3 || position.count < 3) return null
+
+  obj.updateWorldMatrix(true, false)
+  fillMesh.updateWorldMatrix(true, false)
+  const vertices: SavedPolygonVertex[] = []
+  for (let index = 0; index < position.count; index++) {
+    const vertex = new THREE.Vector3(position.getX(index), position.getY(index), position.getZ(index))
+    fillMesh.localToWorld(vertex)
+    obj.worldToLocal(vertex)
+    const savedVertex = toSavedPolygonVertex(vertex)
+    if (savedVertex) vertices.push(savedVertex)
+  }
+
+  return vertices.length >= 3 ? vertices : null
+}
+
+type SerializableRootKind = 'imported' | 'primitive' | 'polygon'
+
+const isPivotWrappedAuthoredRoot = (
+  obj: THREE.Object3D,
+  scene: THREE.Scene
+): boolean => Boolean(
+  obj.parent?.userData.isPivotWrapper && obj.parent.parent === scene
+)
+
+const getPivotWrappedAuthoredRoot = (wrapper: THREE.Object3D): THREE.Object3D | null => {
+  if (!wrapper.userData.isPivotWrapper) return null
+
+  const originalModel = wrapper.userData.originalModel
+  if (originalModel instanceof THREE.Object3D && originalModel.parent === wrapper) {
+    return originalModel
+  }
+
+  return wrapper.children.find((child) => Boolean(
+    child.userData.fileName ||
+    child.userData.isModel ||
+    child.userData.isImportedModel ||
+    child.userData.isPrimitive ||
+    child.userData.isPolygon
+  )) ?? null
+}
+
+/** Resolve editor-only top-level pivot wrappers to their authored object without reparenting. */
+const collectAuthoredSceneRoots = (scene: THREE.Scene): THREE.Object3D[] => {
+  const roots: THREE.Object3D[] = []
+  const seen = new Set<THREE.Object3D>()
+
+  for (const child of scene.children) {
+    const authoredRoot = child.userData.isPivotWrapper
+      ? getPivotWrappedAuthoredRoot(child)
+      : child
+    if (authoredRoot && !seen.has(authoredRoot)) {
+      seen.add(authoredRoot)
+      roots.push(authoredRoot)
+    }
+  }
+
+  return roots
+}
+
+const getSerializableTransform = (
+  obj: THREE.Object3D,
+  scene: THREE.Scene,
+  isTopLevel: boolean
+): {
+  position: { x: number; y: number; z: number }
+  rotation: { x: number; y: number; z: number }
+  scale: { x: number; y: number; z: number }
+} => {
+  if (!isTopLevel || !isPivotWrappedAuthoredRoot(obj, scene)) {
+    return {
+      position: { x: obj.position.x, y: obj.position.y, z: obj.position.z },
+      rotation: { x: obj.rotation.x, y: obj.rotation.y, z: obj.rotation.z },
+      scale: { x: obj.scale.x, y: obj.scale.y, z: obj.scale.z }
+    }
+  }
+
+  obj.updateWorldMatrix(true, false)
+  const position = new THREE.Vector3()
+  const quaternion = new THREE.Quaternion()
+  const scale = new THREE.Vector3()
+  obj.matrixWorld.decompose(position, quaternion, scale)
+  const rotation = new THREE.Euler().setFromQuaternion(quaternion, obj.rotation.order)
+  return {
+    position: { x: position.x, y: position.y, z: position.z },
+    rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
+    scale: { x: scale.x, y: scale.y, z: scale.z }
+  }
+}
+
+const cloneAuthoredRootForExport = (
+  obj: THREE.Object3D,
+  scene: THREE.Scene
+): THREE.Object3D => {
+  const clone = obj.clone(true)
+  if (isPivotWrappedAuthoredRoot(obj, scene)) {
+    obj.updateWorldMatrix(true, false)
+    obj.matrixWorld.decompose(clone.position, clone.quaternion, clone.scale)
+    clone.updateMatrix()
+  }
+  return clone
+}
+
+/**
+ * A top-level project entry is written only when the matching restore branch has all of
+ * the data it requires. Generic scene nodes are runtime/rendering infrastructure unless
+ * and until they gain an explicit, lossless schema.
+ */
+const getSerializableRootKind = (
+  obj: THREE.Object3D,
+  scene: THREE.Scene,
+  primitiveType: SerializablePrimitiveType | null,
+  polygonVertices: SavedSceneObject['polygonVertices'] | null
+): SerializableRootKind | null => {
+  if (obj.parent !== scene && !isPivotWrappedAuthoredRoot(obj, scene)) return null
+  if (typeof obj.userData.fileName === 'string' && obj.userData.fileName.trim() !== '') {
+    return 'imported'
+  }
+  if (primitiveType) return 'primitive'
+  if (polygonVertices && polygonVertices.length >= 3) return 'polygon'
+  return null
 }
 
 // Serialize a scene object recursively
@@ -897,19 +946,35 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
     obj.type === 'TransformControls' ||
     obj.userData.isStartingObjectsGroup ||
     obj.userData.isNativeObjectsGroup ||
-    obj.userData.isPivotWrapper ||
-    (obj.parent && obj.parent.userData.isPivotWrapper)
+    obj.userData.isPivotWrapper
   ) {
     return null
   }
 
+  const primitiveType = getSerializablePrimitiveType(obj)
+  const polygonVertices = getSerializablePolygonVertices(obj)
+  const rootKind = isTopLevel
+    ? getSerializableRootKind(obj, scene, primitiveType, polygonVertices)
+    : null
+
+  // P0 persistence truthfulness: do not serialize arbitrary top-level renderer state as
+  // generic project content. The old material/child heuristic captured TransformControls,
+  // shadow helpers and effect meshes, then restoreSceneObject could only create empty groups.
+  if (isTopLevel && !rootKind) {
+    console.debug(
+      `[ProjectPersistence] Skipping non-restorable scene root: "${obj.name || 'unnamed'}" (${obj.type})`
+    )
+    return null
+  }
+
+  const transform = getSerializableTransform(obj, scene, isTopLevel)
   const saved: SavedSceneObject = {
     id: obj.uuid,
     name: obj.name || 'Unnamed Object',
     type: 'other',
-    position: { x: obj.position.x, y: obj.position.y, z: obj.position.z },
-    rotation: { x: obj.rotation.x, y: obj.rotation.y, z: obj.rotation.z },
-    scale: { x: obj.scale.x, y: obj.scale.y, z: obj.scale.z },
+    position: transform.position,
+    rotation: transform.rotation,
+    scale: transform.scale,
     visible: obj.visible,
     materials: [],
     userData: {}
@@ -919,12 +984,12 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
   // 1. It's a top-level object (direct child of scene) AND
   // 2. It has a fileName
   // This prevents child objects inside models from being saved as separate models
-  const isDirectChildOfScene = obj.parent === scene
-  const hasFileName = !!obj.userData.fileName
+  const isDirectChildOfScene = obj.parent === scene || isPivotWrappedAuthoredRoot(obj, scene)
+  const hasFileName = typeof obj.userData.fileName === 'string' && obj.userData.fileName.trim() !== ''
   
   // Only mark as "imported" model if it's a top-level object with a fileName
   // Child objects should never be saved as models, even if they have the isModel flag
-  if (hasFileName && isDirectChildOfScene) {
+  if (hasFileName && isDirectChildOfScene && (!isTopLevel || rootKind === 'imported')) {
     saved.userData!.fileName = obj.userData.fileName
     saved.userData!.isModel = obj.userData.isModel
     saved.userData!.isImportedModel = obj.userData.isImportedModel
@@ -933,6 +998,7 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
       saved.fileName = obj.userData.fileName
     // DATA-1: Persist a per-occurrence instance id so identical fileNames stay distinct.
     const instanceId = ensureInstanceId(obj.userData, obj.uuid)
+    saved.assetId = obj.userData.projectAssetId || instanceId
     saved.instanceId = instanceId
     saved.userData!.instanceId = instanceId
     // Also save fileUrl if available (for loading referenced files)
@@ -951,15 +1017,9 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
   }
   
   // Check for primitives (only if not already marked as imported)
-  if (saved.type === 'other' && obj.name && (obj.name.startsWith('Box ') || obj.name.startsWith('Sphere ') || 
-             obj.name.startsWith('Plane ') || obj.name.startsWith('Cone ') || 
-             obj.name.startsWith('Cylinder ') || obj.name.startsWith('Torus ') ||
-             obj.name.startsWith('Tetrahedron ') || obj.name.startsWith('Octahedron '))) {
+  if (saved.type === 'other' && primitiveType) {
     saved.type = 'primitive'
-    const typeMatch = obj.name.match(/^(Box|Sphere|Plane|Cone|Cylinder|Torus|Tetrahedron|Octahedron)/)
-    if (typeMatch) {
-      saved.primitiveType = typeMatch[1].toLowerCase() as any
-    }
+    saved.primitiveType = primitiveType
     if (obj instanceof THREE.Mesh && obj.geometry) {
       const box = new THREE.Box3().setFromObject(obj)
       saved.primitiveSize = {
@@ -968,13 +1028,9 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
         z: box.max.z - box.min.z
       }
     }
-  } else if (obj.userData.isPolygon) {
+  } else if (polygonVertices) {
     saved.type = 'polygon'
-    if (obj.userData.vertices) {
-      saved.polygonVertices = obj.userData.vertices.map((v: THREE.Vector3) => ({
-        x: v.x, y: v.y, z: v.z
-      }))
-    }
+    saved.polygonVertices = polygonVertices
     if (obj.userData.fillOpacity !== undefined) {
       saved.polygonFillOpacity = obj.userData.fillOpacity
     }
@@ -982,19 +1038,26 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
 
   // Serialize materials
   // CRITICAL: Pass textureFilesInModelFiles to skip embedding textures that are already saved
-  if (obj instanceof THREE.Mesh && obj.material) {
-    const materials = Array.isArray(obj.material) ? obj.material : [obj.material]
-    for (const mat of materials) {
-      // Get textureFilesInModelFiles from the closure (set during createProjectSnapshot)
-      const textureFilesSet = (serializeSceneObjects as any).textureFilesInModelFiles || new Set<string>()
-      const serialized = await serializeMaterial(mat, false, textureFilesSet, undefined) // Progress callback not available at material level
+  const materialOwner = obj instanceof THREE.Mesh
+    ? obj
+    : saved.type === 'polygon'
+      ? getPolygonFillMesh(obj)
+      : null
+  if (materialOwner?.material) {
+    const materials = Array.isArray(materialOwner.material)
+      ? materialOwner.material
+      : [materialOwner.material]
+    for (const [index, mat] of materials.entries()) {
+      const serialized = await serializeMaterial(mat, materialOwner, index)
       saved.materials.push(serialized)
     }
   }
 
-  // Serialize children (recursively, but skip pivot wrappers and helpers)
-  // Pass false for isTopLevel since these are children, not top-level objects
-  if (obj.children.length > 0) {
+  // Imported descendants are state overlays for the freshly loaded asset hierarchy, so
+  // they are meaningful even though their saved type is usually "other". Primitive and
+  // polygon children are renderer representations/helpers; both root types are rebuilt
+  // directly and must not acquire empty Group placeholders during restore.
+  if (obj.children.length > 0 && (!isTopLevel || saved.type === 'imported')) {
     saved.children = []
     for (const child of obj.children) {
       const childSaved = await serializeSceneObject(child, scene, false)
@@ -1004,71 +1067,15 @@ const serializeSceneObject = async (obj: THREE.Object3D, scene: THREE.Scene, isT
     }
   }
 
-  // CRITICAL: Skip saving empty "other" type objects (empty groups with no content)
-  // These create "Unnamed Object" entries that appear empty in the scene
-  // NOTE: This check happens AFTER children are serialized, so we can check if saved.children has content
-  if (saved.type === 'other' && isTopLevel) {
-    // Check if this object has any actual content
-    let hasContent = false
-    
-    // Check if it's a mesh (has geometry)
-    if (obj instanceof THREE.Mesh && obj.geometry) {
-      hasContent = true
-    }
-    
-    // Check if it has children that were successfully saved (AFTER serialization)
-    // This is critical - children might have been filtered out during serialization
-    if (saved.children && saved.children.length > 0) {
-      // Double-check: verify at least one child has actual content
-      const hasValidChild = saved.children.some(child => 
-        child.type !== 'other' || // Not an empty "other" type
-        (child.children && child.children.length > 0) || // Has children
-        (child.materials && child.materials.length > 0) // Has materials
-      )
-      if (hasValidChild) {
-        hasContent = true
-      }
-    }
-    
-    // Check if it has materials (might be a mesh that will be restored)
-    if (saved.materials && saved.materials.length > 0) {
-      hasContent = true
-    }
-    
-    // Check if it has any meaningful userData
-    const meaningfulUserData = Object.keys(obj.userData).filter(key => 
-      !key.startsWith('_') && 
-      key !== 'isStartingObjectsGroup' && 
-      key !== 'isNativeObjectsGroup' &&
-      key !== 'isPivotWrapper'
-    )
-    if (meaningfulUserData.length > 0) {
-      hasContent = true
-    }
-    
-    // If it's an empty group with no content, skip saving it
-    if (!hasContent) {
-      console.log(`[ProjectPersistence] Skipping empty "other" type object: "${saved.name}" (no content to save, children: ${saved.children?.length || 0}, materials: ${saved.materials?.length || 0})`)
-      return null
-    }
-  }
-
   return saved
 }
 
 // Serialize all scene objects with periodic yields to prevent blocking
 const serializeSceneObjects = async (
-  scene: THREE.Scene,
-  textureFilesInModelFiles?: Set<string>
+  scene: THREE.Scene
 ): Promise<SavedSceneObject[]> => {
-  // Store textureFilesInModelFiles for use in serializeMaterial
-  (serializeSceneObjects as any).textureFilesInModelFiles = textureFilesInModelFiles || new Set<string>()
-  
-  // Reset texture counter at start
-  textureSerializationCount = 0
-  
   const objects: SavedSceneObject[] = []
-  const children = Array.from(scene.children)
+  const children = collectAuthoredSceneRoots(scene)
   let processed = 0
   
   console.log(`[ProjectPersistence] Serializing ${children.length} scene object(s)...`)
@@ -1100,11 +1107,11 @@ const serializeSceneObjects = async (
     // Yield to browser every 5 objects to prevent blocking
     if (processed % 5 === 0) {
       await yieldToBrowser()
-      console.log(`[ProjectPersistence] Progress: ${processed}/${children.length} objects serialized (${textureSerializationCount} textures)`)
+      console.log(`[ProjectPersistence] Progress: ${processed}/${children.length} objects serialized`)
     }
   }
   
-  console.log(`[ProjectPersistence] ✅ Serialized ${objects.length} scene object(s) with ${textureSerializationCount} textures`)
+  console.log(`[ProjectPersistence] ✅ Serialized ${objects.length} scene object(s)`)
   return objects
 }
 
@@ -1115,7 +1122,7 @@ export async function serializeSceneObjectsForTests(
   return serializeSceneObjects(scene)
 }
 
-export async function createProjectSnapshot(onProgress?: (progress: number, message: string) => void): Promise<SavedProject> {
+export async function createProjectSnapshot(onProgress?: (progress: number, message: string) => void, attachments?: Map<string, File>): Promise<SavedProject> {
   const store = useAppStore.getState()
   const viewer = getSharedViewer()
   if (!viewer) {
@@ -1142,19 +1149,14 @@ export async function createProjectSnapshot(onProgress?: (progress: number, mess
 
   onProgress?.(5, 'Collecting scene objects...')
   
-  // CRITICAL: First collect all texture file names that will be embedded in modelFiles
-  // This allows us to skip embedding them again in materials (reduces file size significantly)
-  const textureFilesInModelFiles = new Set<string>()
-  
-  // Serialize all scene objects (textureFilesInModelFiles will be populated after modelFiles are collected)
-  // We'll do this in two passes: first collect modelFiles, then serialize with texture info
+  // Serialize all scene objects before collecting the remaining project state.
   const sceneObjects = await serializeSceneObjects(viewer.scene)
   onProgress?.(10, 'Scene objects collected')
 
   // Load hotspots from localStorage
   let hotspots: SavedProject['store']['hotspots'] = []
   try {
-    const hotspotsStorage = localStorage.getItem('3d-viewer-hotspots')
+    const hotspotsStorage = localStorage.getItem(HOTSPOTS_STORAGE_KEY)
     if (hotspotsStorage) {
       const parsed = JSON.parse(hotspotsStorage)
       if (Array.isArray(parsed)) {
@@ -1171,426 +1173,60 @@ export async function createProjectSnapshot(onProgress?: (progress: number, mess
   // Collect model files from scene objects - IMPROVED: Include file data if available
   // CRITICAL: Only process top-level models (direct children of scene) to match serialization logic
   const modelFiles: SavedProject['store']['modelFiles'] = []
-  const processedFileNames = new Set<string>()
-  const processedTextureFiles = new Set<string>() // Track texture files to avoid duplicates
-  const modelFilePromises: Promise<void>[] = []
-  
-  // Track total embedded size to prevent excessive file sizes
-  let totalEmbeddedSize = 0
-  const MAX_TOTAL_EMBEDDED_SIZE = 100 * 1024 * 1024 // 100MB total limit
-  
-  // Count total models for progress tracking
-  const topLevelModels = Array.from(viewer.scene.children).filter(obj => 
-    obj.parent === viewer.scene && (obj.userData.isModel || obj.userData.isImportedModel)
-  )
-  let processedModels = 0
-  
-  // Only iterate through direct children of scene (top-level objects)
-  // This matches the serialization logic which only saves top-level objects
-  for (const obj of viewer.scene.children) {
-    // Only process if it's a model and is a direct child of scene
-    const isTopLevelModel = obj.parent === viewer.scene && (obj.userData.isModel || obj.userData.isImportedModel)
-    if (isTopLevelModel) {
-      const fileName = obj.userData.fileName
-      if (fileName && !processedFileNames.has(fileName)) {
-        processedFileNames.add(fileName)
-        
-        // Create promise for async file processing
-        const filePromise = (async () => {
-          processedModels++
-          onProgress?.(15 + Math.floor((processedModels / topLevelModels.length) * 20), `Processing model ${processedModels}/${topLevelModels.length}...`)
-          // Try to get original file from registry
-          const originalFile = fileRegistry.getModelFile(fileName)
-          
-          // CRITICAL: Debug file lookup
-          if (!originalFile) {
-            console.warn(`[ProjectPersistence] ⚠️ Model file "${fileName}" not found in registry`)
-            console.warn(`[ProjectPersistence]   Available files in registry:`, Array.from(fileRegistry.getAllModelFiles().keys()))
-            console.warn(`[ProjectPersistence]   Object userData:`, {
-              fileName: obj.userData.fileName,
-              fileUrl: obj.userData.fileUrl,
-              isModel: obj.userData.isModel,
-              isImportedModel: obj.userData.isImportedModel
-            })
-          } else {
-            console.log(`[ProjectPersistence] ✅ Found model file in registry: ${fileName} (${(originalFile.size / 1024 / 1024).toFixed(2)} MB)`)
-          }
-          
-          // Get fileUrl from object userData (might be blob URL, data URL, or external URL)
-          const fileUrl = obj.userData.fileUrl
-          
-          const modelFileEntry: NonNullable<SavedProject['store']['modelFiles']>[number] = {
-            fileName,
-            fileUrl: fileUrl || undefined
-          }
-          
-          // If we have a fileUrl but no file in registry, try to fetch it now for embedding
-          // This handles cases where models were loaded from URLs
-          if (fileUrl && !originalFile && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://'))) {
-            try {
-              console.log(`[ProjectPersistence] Attempting to fetch model file from URL for embedding: ${fileName}`)
-              const response = await fetch(fileUrl)
-              if (response.ok) {
-                const blob = await response.blob()
-                const file = new File([blob], fileName, { type: blob.type || 'application/octet-stream' })
-                // Register it for future use
-                fileRegistry.registerModelFile(fileName, file)
-                // Now try to embed it
-                if (file.size < 50 * 1024 * 1024) {
-                  const buffer = await file.arrayBuffer()
-                  modelFileEntry.fileData = arrayBufferToBase64(buffer)
-                  console.log(`[ProjectPersistence] ✅ Fetched and embedded model file from URL: ${fileName} (${(file.size / 1024 / 1024).toFixed(2)} MB)`)
-                } else {
-                  console.log(`[ProjectPersistence] Model file from URL is too large (${(file.size / 1024 / 1024).toFixed(2)} MB), storing reference only`)
-                }
-              }
-            } catch (fetchError) {
-              console.warn(`[ProjectPersistence] Could not fetch model file from URL ${fileUrl}:`, fetchError)
-              // Continue with just the URL reference
-            }
-          }
-          
-          // IMPROVED: For GLTF files, detect and save external .bin files AND texture images
-          let binFilesToSave: Array<{ fileName: string; file: File }> = []
-          let textureFilesToSave: Array<{ fileName: string; file: File }> = []
-          if (originalFile && fileName.toLowerCase().endsWith('.gltf')) {
-            try {
-              const gltfText = await originalFile.text()
-              const gltfJson = JSON.parse(gltfText)
-              
-              // Get base directory for resolving relative paths
-              const gltfDir = obj.userData.fileUrl 
-                ? obj.userData.fileUrl.substring(0, obj.userData.fileUrl.lastIndexOf('/') + 1)
-                : ''
-              
-              // Check for external buffer references (.bin files)
-              if (gltfJson.buffers && Array.isArray(gltfJson.buffers)) {
-                for (const buffer of gltfJson.buffers) {
-                  if (buffer.uri && !buffer.uri.startsWith('data:')) {
-                    // External .bin file referenced
-                    const binFileName = buffer.uri.split('/').pop() || buffer.uri
-                    // Try to find the .bin file - check registry first, then try to find by name
-                    let binFile = fileRegistry.getModelFile(binFileName)
-                    
-                    // If not in registry, try to find it in the same directory as the GLTF
-                    if (!binFile && gltfDir) {
-                      const binUrl = gltfDir + binFileName
-                      try {
-                        const response = await fetch(binUrl)
-                        if (response.ok) {
-                          const blob = await response.blob()
-                          binFile = new File([blob], binFileName, { type: 'application/octet-stream' })
-                          fileRegistry.registerModelFile(binFileName, binFile)
-                          console.log(`[ProjectPersistence] Found and registered .bin file: ${binFileName}`)
-                        }
-                      } catch (fetchError) {
-                        // .bin file not accessible via URL - will need to be loaded manually
-                        console.warn(`[ProjectPersistence] Could not fetch .bin file ${binFileName} from ${binUrl}`)
-                      }
-                    }
-                    
-                    if (binFile) {
-                      binFilesToSave.push({ fileName: binFileName, file: binFile })
-                    } else {
-                      console.warn(`[ProjectPersistence] ⚠️ GLTF references .bin file "${binFileName}" but file not found. Model may not load correctly.`)
-                    }
-                  }
-                }
-              }
-              
-              // Check for external texture image references
-              if (gltfJson.images && Array.isArray(gltfJson.images)) {
-                for (const image of gltfJson.images) {
-                  // Only process images with URI (external files), skip bufferView (embedded) and data URIs
-                  if (image.uri && !image.uri.startsWith('data:') && image.bufferView === undefined) {
-                    // Preserve the original path from GLTF (e.g., "images/texture.jpg")
-                    const texturePath = image.uri
-                    const textureFileName = texturePath.split('/').pop() || texturePath
-                    
-                    // Try to find the texture file - check registry first (by filename)
-                    let textureFile = fileRegistry.getModelFile(textureFileName)
-                    
-                    // If not in registry, try to fetch it from the same directory as the GLTF
-                    if (!textureFile && gltfDir) {
-                      // Handle both absolute and relative paths
-                      let textureUrl = texturePath
-                      if (!textureUrl.startsWith('http://') && !textureUrl.startsWith('https://') && !textureUrl.startsWith('blob:')) {
-                        // Relative path - resolve against GLTF directory
-                        textureUrl = gltfDir + texturePath
-                      }
-                      
-                      try {
-                        const response = await fetch(textureUrl)
-                        if (response.ok) {
-                          const blob = await response.blob()
-                          // Determine MIME type from response or file extension
-                          let mimeType = blob.type || 'image/png'
-                          if (!mimeType.startsWith('image/')) {
-                            const ext = textureFileName.split('.').pop()?.toLowerCase()
-                            if (ext === 'jpg' || ext === 'jpeg') mimeType = 'image/jpeg'
-                            else if (ext === 'png') mimeType = 'image/png'
-                            else if (ext === 'webp') mimeType = 'image/webp'
-                            else mimeType = 'image/png' // default
-                          }
-                          textureFile = new File([blob], textureFileName, { type: mimeType })
-                          // Register with filename (for lookup by filename)
-                          fileRegistry.registerModelFile(textureFileName, textureFile)
-                          console.log(`[ProjectPersistence] Found and registered texture file: ${texturePath} (${textureFileName}, ${(blob.size / 1024).toFixed(2)} KB)`)
-                        }
-                      } catch (fetchError) {
-                        console.warn(`[ProjectPersistence] Could not fetch texture file ${texturePath} from ${textureUrl}:`, fetchError)
-                      }
-                    }
-                    
-                    if (textureFile) {
-                      // Save with filename (for compatibility), but we'll match by path during restore
-                      textureFilesToSave.push({ fileName: textureFileName, file: textureFile })
-                    } else {
-                      console.warn(`[ProjectPersistence] ⚠️ GLTF references texture "${texturePath}" but file not found. Textures may not load correctly.`)
-                    }
-                  }
-                }
-              }
-            } catch (gltfParseError) {
-              console.warn(`[ProjectPersistence] Could not parse GLTF to find .bin files:`, gltfParseError)
-            }
-          }
-          
-          // IMPROVED: Embed file data if available and file is reasonably sized (< 50MB)
-          // Also check total embedded size limit
-          const estimatedBase64Size = originalFile ? originalFile.size * 1.33 : 0
-          const canEmbed = originalFile && 
-                          originalFile.size < 50 * 1024 * 1024 && 
-                          (totalEmbeddedSize + estimatedBase64Size) <= MAX_TOTAL_EMBEDDED_SIZE
-          
-          if (canEmbed) {
-            try {
-              const buffer = await originalFile.arrayBuffer()
-              
-              // CRITICAL: Validate buffer before encoding
-              if (!buffer || buffer.byteLength === 0) {
-                console.warn(`[ProjectPersistence] ⚠️ Empty buffer for ${fileName}, skipping embedding`)
-              } else if (buffer.byteLength !== originalFile.size) {
-                console.warn(`[ProjectPersistence] ⚠️ Buffer size mismatch for ${fileName}: buffer=${buffer.byteLength}, file.size=${originalFile.size}`)
-              }
-              
-              // Encode to base64
-              const base64 = arrayBufferToBase64(buffer)
-              totalEmbeddedSize += base64.length
-              
-              // CRITICAL: Validate base64 encoding by decoding and comparing sizes
-              try {
-                const testDecode = base64ToArrayBuffer(base64)
-                if (testDecode.byteLength !== buffer.byteLength) {
-                  console.error(`[ProjectPersistence] ❌ Base64 encoding validation failed for ${fileName}: ` +
-                    `original=${buffer.byteLength}, decoded=${testDecode.byteLength}`)
-                  // Continue anyway but log the issue
-                } else {
-                  console.log(`[ProjectPersistence] ✅ Base64 encoding validated for ${fileName} (${buffer.byteLength} bytes)`)
-                }
-              } catch (validationError) {
-                console.error(`[ProjectPersistence] ❌ Base64 validation error for ${fileName}:`, validationError)
-                // Continue anyway - might still work
-              }
-              
-              modelFileEntry.fileData = base64
-              console.log(`[ProjectPersistence] ✅ Embedded model file data: ${fileName} (${(originalFile.size / 1024 / 1024).toFixed(2)} MB, base64: ${base64.length} chars)`)
-              
-              // Also save referenced .bin files (with size limit check)
-              for (const { fileName: binFileName, file: binFile } of binFilesToSave) {
-                const binEstimatedSize = binFile.size * 1.33
-                if (binFile.size < 50 * 1024 * 1024 && (totalEmbeddedSize + binEstimatedSize) <= MAX_TOTAL_EMBEDDED_SIZE) {
-                  try {
-                    const binBuffer = await binFile.arrayBuffer()
-                    const binBase64 = arrayBufferToBase64(binBuffer)
-                    
-                    // Create a separate model file entry for the .bin file
-                    const binFileEntry: NonNullable<SavedProject['store']['modelFiles']>[number] = {
-                      fileName: binFileName,
-                      fileData: binBase64
-                    }
-                    modelFiles.push(binFileEntry)
-                    totalEmbeddedSize += binBase64.length
-                    console.log(`[ProjectPersistence] ✅ Embedded referenced .bin file: ${binFileName} (${(binFile.size / 1024 / 1024).toFixed(2)} MB)`)
-                  } catch (binError) {
-                    console.warn(`[ProjectPersistence] Failed to embed .bin file ${binFileName}:`, binError)
-                  }
-                } else {
-                  if (totalEmbeddedSize + binEstimatedSize > MAX_TOTAL_EMBEDDED_SIZE) {
-                    console.log(`[ProjectPersistence] .bin file ${binFileName} skipped: total embedded size limit reached`)
-                  } else {
-                    console.log(`[ProjectPersistence] .bin file ${binFileName} is too large (${(binFile.size / 1024 / 1024).toFixed(2)} MB), storing reference only`)
-                  }
-                }
-              }
-              
-              // Also save referenced texture files (with deduplication)
-              for (const { fileName: textureFileName, file: textureFile } of textureFilesToSave) {
-                // Skip if already processed (deduplication)
-                if (processedTextureFiles.has(textureFileName)) {
-                  console.log(`[ProjectPersistence] Skipping duplicate texture file: ${textureFileName}`)
-                  continue
-                }
-                
-                // Check total size limit
-                const estimatedBase64Size = textureFile.size * 1.33 // Base64 adds ~33%
-                if (totalEmbeddedSize + estimatedBase64Size > MAX_TOTAL_EMBEDDED_SIZE) {
-                  console.log(`[ProjectPersistence] Skipping texture ${textureFileName}: total embedded size limit reached (${(totalEmbeddedSize / 1024 / 1024).toFixed(2)} MB)`)
-                  continue
-                }
-                
-                if (textureFile.size < 50 * 1024 * 1024) {
-                  try {
-                    const textureBuffer = await textureFile.arrayBuffer()
-                    const textureBase64 = arrayBufferToBase64(textureBuffer)
-                    
-                    // Create a separate model file entry for the texture file
-                    const textureFileEntry: NonNullable<SavedProject['store']['modelFiles']>[number] = {
-                      fileName: textureFileName,
-                      fileData: textureBase64
-                    }
-                    modelFiles.push(textureFileEntry)
-                    processedTextureFiles.add(textureFileName)
-                    totalEmbeddedSize += textureBase64.length
-                    console.log(`[ProjectPersistence] ✅ Embedded referenced texture file: ${textureFileName} (${(textureFile.size / 1024).toFixed(2)} KB)`)
-                  } catch (textureError) {
-                    console.warn(`[ProjectPersistence] Failed to embed texture file ${textureFileName}:`, textureError)
-                  }
-                } else {
-                  console.log(`[ProjectPersistence] Texture file ${textureFileName} is too large (${(textureFile.size / 1024 / 1024).toFixed(2)} MB), storing reference only`)
-                }
-              }
-            } catch (error) {
-              console.warn(`[ProjectPersistence] Failed to embed model file ${fileName}:`, error)
-              // Still save the fileUrl if available
-              if (!modelFileEntry.fileUrl && obj.userData.fileUrl) {
-                modelFileEntry.fileUrl = obj.userData.fileUrl
-              }
-            }
-          } else if (originalFile && (originalFile.size >= 50 * 1024 * 1024 || (totalEmbeddedSize + estimatedBase64Size) > MAX_TOTAL_EMBEDDED_SIZE)) {
-            if ((totalEmbeddedSize + estimatedBase64Size) > MAX_TOTAL_EMBEDDED_SIZE) {
-              console.log(`[ProjectPersistence] Model file ${fileName} skipped: total embedded size limit reached (${(totalEmbeddedSize / 1024 / 1024).toFixed(2)} MB used)`)
-            } else {
-            console.log(`[ProjectPersistence] Model file ${fileName} is too large (${(originalFile.size / 1024 / 1024).toFixed(2)} MB), storing reference only`)
-            }
-            // Ensure fileUrl is saved even for large files
-            if (!modelFileEntry.fileUrl && obj.userData.fileUrl) {
-              modelFileEntry.fileUrl = obj.userData.fileUrl
-              console.log(`[ProjectPersistence] ✅ Saved fileUrl for large model: ${fileName}`)
-            } else if (!modelFileEntry.fileUrl) {
-              // CRITICAL: For files loaded from disk, we can't restore them automatically
-              // But we can mark them so the user knows they need to reload
-              if (obj.userData.fileSource === 'disk') {
-                console.warn(`[ProjectPersistence] ⚠️ Large model ${fileName} was loaded from disk and cannot be automatically restored`)
-                console.warn(`[ProjectPersistence]   File size: ${(obj.userData.fileSize / 1024 / 1024).toFixed(2)} MB`)
-                console.warn(`[ProjectPersistence]   User will need to manually reload this file when loading the project`)
-                // Store a special marker to indicate this file needs manual reload
-                modelFileEntry.requiresManualReload = true
-                modelFileEntry.originalFileSize = obj.userData.fileSize
-              } else {
-                console.warn(`[ProjectPersistence] ⚠️ Large model ${fileName} has no fileUrl - may not be restorable`)
-              }
-            }
-          } else if (!originalFile && !fileUrl) {
-            // No file in registry and no URL - this is a problem
-            console.error(`[ProjectPersistence] ❌ CRITICAL: Model file ${fileName} not found in registry and no URL available.`)
-            console.error(`[ProjectPersistence]   This model will NOT be restorable when loading the project.`)
-            console.error(`[ProjectPersistence]   Please ensure the model file is loaded before saving the project.`)
-            console.error(`[ProjectPersistence]   Debug info:`, {
-              fileName,
-              objectName: obj.name,
-              userDataFileName: obj.userData.fileName,
-              userDataFileUrl: obj.userData.fileUrl,
-              isModel: obj.userData.isModel,
-              isImportedModel: obj.userData.isImportedModel,
-              registryFiles: Array.from(fileRegistry.getAllModelFiles().keys())
-            })
-          } else if (!originalFile && fileUrl) {
-            console.log(`[ProjectPersistence] Model file ${fileName} not in registry but has URL: ${fileUrl}`)
-            console.log(`[ProjectPersistence]   Will attempt to load from URL when restoring project.`)
-            
-            // If it's a blob URL, we can't fetch it, but we should still save the reference
-            if (fileUrl.startsWith('blob:')) {
-              console.warn(`[ProjectPersistence] ⚠️ Model file ${fileName} has blob URL - cannot be restored from blob URL.`)
-              console.warn(`[ProjectPersistence]   The file should have been registered when loaded. This may indicate a registration issue.`)
-            }
-          }
-          
-          modelFiles.push(modelFileEntry)
-        })()
-        
-        modelFilePromises.push(filePromise)
+  let embeddedBytes = 0
+  async function appendFile(fileName: string, file: File, identity: { assetId?: string; dependencyOf?: string }) {
+    const entry = { fileName, ...identity }
+    if (attachments) {
+      if (file.size > ZIP_ARCHIVE_BOUNDS.maxEntryUncompressedBytes) {
+        throw new Error('Project ZIP supports files up to 256 MiB each: ' + fileName)
       }
-    }
-  }
-  
-  // Wait for all file processing to complete
-  await Promise.all(modelFilePromises)
-  
-  // CRITICAL: Validate that all models have files or URLs
-  console.log(`[ProjectPersistence] ========================================`)
-  console.log(`[ProjectPersistence] 📊 PROJECT SAVE SUMMARY`)
-  console.log(`[ProjectPersistence] ========================================`)
-  console.log(`[ProjectPersistence] Scene objects serialized: ${sceneObjects.length}`)
-  console.log(`[ProjectPersistence] Model files collected: ${modelFiles.length}`)
-  
-  // Count models by type
-  const importedModels = sceneObjects.filter(obj => obj.type === 'imported')
-  const primitives = sceneObjects.filter(obj => obj.type === 'primitive')
-  const otherObjects = sceneObjects.filter(obj => obj.type === 'other')
-  
-  console.log(`[ProjectPersistence]   - Imported models: ${importedModels.length}`)
-  console.log(`[ProjectPersistence]   - Primitives: ${primitives.length}`)
-  console.log(`[ProjectPersistence]   - Other objects: ${otherObjects.length}`)
-  
-  // Check for models without files
-  const modelsWithoutFiles: string[] = []
-  importedModels.forEach(model => {
-    if (model.fileName) {
-      const hasFile = modelFiles.some(f => f.fileName === model.fileName && f.fileData)
-      const hasUrl = modelFiles.some(f => f.fileName === model.fileName && f.fileUrl)
-      if (!hasFile && !hasUrl) {
-        modelsWithoutFiles.push(model.fileName)
+      const archivePath = 'assets/' + attachments.size
+      attachments.set(archivePath, file)
+      modelFiles.push({ ...entry, archivePath })
+    } else {
+      embeddedBytes += file.size
+      if (file.size >= 50 * 1024 * 1024 || embeddedBytes > PROJECT_JSON_BOUNDS.maxEmbeddedBase64Bytes) {
+        throw new Error('Project was not saved. JSON supports files under 50 MiB and up to 100 MiB of source data. Choose Save Packaged Project (ZIP).')
       }
+      modelFiles.push({ ...entry, fileData: arrayBufferToBase64(await file.arrayBuffer()) })
     }
-  })
-  
-  if (modelsWithoutFiles.length > 0) {
-    console.warn(`[ProjectPersistence] ⚠️ WARNING: ${modelsWithoutFiles.length} model(s) have no embedded file data or URL:`)
-    modelsWithoutFiles.forEach(fileName => {
-      console.warn(`[ProjectPersistence]   - ${fileName}`)
-    })
-    console.warn(`[ProjectPersistence]   These models may not be restorable when loading the project.`)
-  } else {
-    console.log(`[ProjectPersistence] ✅ All models have file data or URLs`)
   }
-  
-  // Count embedded vs referenced files
-  const embeddedFiles = modelFiles.filter(f => f.fileData).length
-  const referencedFiles = modelFiles.filter(f => !f.fileData && f.fileUrl).length
-  const missingFiles = modelFiles.filter(f => !f.fileData && !f.fileUrl).length
-  
-  // Calculate total embedded size
-  let totalEmbeddedBytes = 0
-  modelFiles.forEach(f => {
-    if (f.fileData) {
-      // Base64 size is ~33% larger than original, so estimate original size
-      totalEmbeddedBytes += Math.floor(f.fileData.length * 0.75)
+
+  for (const root of collectAuthoredSceneRoots(viewer.scene)) {
+    const record = sceneObjects.find(object => object.type === 'imported' && object.id === root.uuid)
+    if (!record?.fileName || !record.assetId) continue
+    const source = getModelSource(root)
+    const original = source?.file ?? fileRegistry.getModelFile(record.fileName)
+    if (!original) throw new Error('Project was not saved because the source file is unavailable: ' + record.fileName)
+    await appendFile(record.fileName, original, { assetId: record.assetId })
+    const dependencies = new Map<string, File>()
+    if (record.fileName.toLowerCase().endsWith('.gltf')) {
+      const gltf = JSON.parse(await original.text())
+      for (const item of [...(gltf.buffers ?? []), ...(gltf.images ?? [])]) {
+        const uri = item.uri
+        if (typeof uri !== 'string' || uri.startsWith('data:') || dependencies.has(uri)) continue
+        const name = uri.split('/').pop() || uri
+        const inputs = source?.companions
+        let file = inputs?.get(uri) ?? inputs?.get(decodeURI(uri)) ?? inputs?.get(name)
+        if (!file && !source && !record.fileUrl) file = fileRegistry.getModelFile(uri)
+        if (!file && record.fileUrl) {
+          const base = new URL(record.fileUrl, window.location.href)
+          const response = await fetch(new URL(uri, base))
+          if (response.ok) file = new File([await response.blob()], name)
+        }
+        if (!file) throw new Error('Project was not saved because a required file is unavailable: ' + uri)
+        dependencies.set(uri, file)
+      }
+    } else if (source?.companions) {
+      for (const [name, file] of source.companions) dependencies.set(name, file)
     }
-  })
-  
-  console.log(`[ProjectPersistence] Model files:`)
-  console.log(`[ProjectPersistence]   - Embedded: ${embeddedFiles} (${(totalEmbeddedBytes / 1024 / 1024).toFixed(2)} MB)`)
-  console.log(`[ProjectPersistence]   - Referenced (URL): ${referencedFiles}`)
-  if (missingFiles > 0) {
-    console.warn(`[ProjectPersistence]   - Missing: ${missingFiles}`)
+    for (const [path, file] of dependencies) {
+      await appendFile(path, file, { dependencyOf: record.assetId })
+    }
   }
-  
-  console.log(`[ProjectPersistence] Total embedded size: ${(totalEmbeddedSize / 1024 / 1024).toFixed(2)} MB / ${(MAX_TOTAL_EMBEDDED_SIZE / 1024 / 1024).toFixed(2)} MB limit`)
-  console.log(`[ProjectPersistence] ========================================`)
 
   return {
-    version: 6, // Version 6: DATA-1 — per-instance ids; no fileName instance collapse on restore
+    version: 7, // Scoped model sources and texture sampling state.
     savedAt: new Date().toISOString(),
     camera: {
       position: { x: cameraState.position.x, y: cameraState.position.y, z: cameraState.position.z },
@@ -1778,14 +1414,16 @@ export async function createProjectSnapshot(onProgress?: (progress: number, mess
 export async function downloadProjectSnapshot(
   chooseFolder: boolean = false,
   onProgress?: (progress: number, message: string) => void
-): Promise<void> {
+): Promise<boolean> {
   try {
     console.log(`[ProjectPersistence] Starting project save...`)
     const snapshot = await createProjectSnapshot(onProgress)
     console.log(`[ProjectPersistence] Project snapshot created successfully`)
     
+  assertJsonStructureBounds(snapshot)
   const json = JSON.stringify(snapshot, null, 2)
   const blob = new Blob([json], { type: 'application/json' })
+  if (blob.size > PROJECT_JSON_BOUNDS.maxJsonBytes) throw new Error('JSON exceeds 250 MiB. Choose Save Packaged Project (ZIP).')
     const blobSizeMB = (blob.size / 1024 / 1024).toFixed(2)
     console.log(`[ProjectPersistence] Project JSON size: ${blobSizeMB} MB`)
     
@@ -1793,6 +1431,9 @@ export async function downloadProjectSnapshot(
   const fileName = `viewer-project-${timestamp}.json`
 
   // Use File System Access API if available and user wants to choose folder
+  if (chooseFolder && window.electronAPI?.saveProjectAs) {
+    return await window.electronAPI.saveProjectAs('json', new Uint8Array(await blob.arrayBuffer()))
+  }
   if (chooseFolder && 'showSaveFilePicker' in window) {
     try {
       const fileHandle = await (window as any).showSaveFilePicker({
@@ -1805,21 +1446,17 @@ export async function downloadProjectSnapshot(
         }]
       })
 
-      const writable = await fileHandle.createWritable()
-      await writable.write(blob)
-      await writable.close()
+      await replaceFileAtomically(fileHandle, blob)
       
       console.log(`[ProjectPersistence] ✅ Project saved to: ${fileHandle.name}`)
       console.log(`[ProjectPersistence] ✅ Project save completed successfully!`)
-      return
+      return true
     } catch (error: any) {
-      // User cancelled or error occurred - fall back to download
-      if (error.name !== 'AbortError') {
-        console.warn('[ProjectPersistence] File System Access API failed, falling back to download:', error)
-      } else {
-        // User cancelled - don't show error
-        return
+      if (error.name === 'AbortError') {
+        return false
       }
+      console.error('[ProjectPersistence] Project file was not replaced:', error)
+      throw error
     }
   }
 
@@ -1835,71 +1472,14 @@ export async function downloadProjectSnapshot(
   
   console.log(`[ProjectPersistence] ✅ Project downloaded: ${fileName}`)
   console.log(`[ProjectPersistence] ✅ Project save completed successfully!`)
+  return true
   } catch (error) {
     console.error(`[ProjectPersistence] ❌ CRITICAL ERROR during project save:`, error)
     throw error
   }
 }
 
-/**
- * Collect all resources (model files, textures, HDR) from the scene
- */
-async function collectSceneResources(scene: THREE.Scene, store: ReturnType<typeof useAppStore.getState>): Promise<{
-  modelFiles: Map<string, File>
-  textureFiles: Map<string, File>
-  hdrFile: File | null
-  resourcePaths: Map<string, string> // Maps original path to relative path in project
-}> {
-  const modelFiles = new Map<string, File>()
-  const textureFiles = new Map<string, File>()
-  const resourcePaths = new Map<string, string>()
-  let hdrFile: File | null = store.hdrFile || null
 
-  // Collect model files from scene objects
-  scene.traverse((obj) => {
-    if (obj.userData.isModel || obj.userData.isImportedModel) {
-      // Try to get the original file if available
-      const fileName = obj.userData.fileName || obj.name
-      if (fileName && !modelFiles.has(fileName)) {
-        // Note: We can't get the original File object from the scene
-        // This would need to be stored when loading, or we'd need to track it
-        // For now, we'll mark it for collection
-        resourcePaths.set(fileName, `models/${fileName}`)
-      }
-    }
-
-    // Collect textures from materials
-    if (obj instanceof THREE.Mesh && obj.material) {
-      const materials = Array.isArray(obj.material) ? obj.material : [obj.material]
-      materials.forEach((mat) => {
-        // Check for texture maps
-        const textureProps = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap', 'displacementMap']
-        textureProps.forEach((prop) => {
-          const texture = (mat as any)[prop] as THREE.Texture | undefined
-          if (texture && texture.image) {
-            // Try to get texture source
-            const image = texture.image
-            if (image instanceof HTMLImageElement && image.src) {
-              // If it's a blob URL, we can't recover the original file
-              // If it's a data URL, we can extract it
-              if (image.src.startsWith('data:')) {
-                const textureName = `texture_${texture.uuid}.png`
-                resourcePaths.set(image.src, `textures/${textureName}`)
-              } else if (!image.src.startsWith('blob:')) {
-                // External URL - we'll note it but can't package it
-                const urlParts = image.src.split('/')
-                const textureName = urlParts[urlParts.length - 1] || `texture_${texture.uuid}.png`
-                resourcePaths.set(image.src, `textures/${textureName}`)
-              }
-            }
-          }
-        })
-      })
-    }
-  })
-
-  return { modelFiles, textureFiles, hdrFile, resourcePaths }
-}
 
 /**
  * Create a packaged project with all resources in a folder structure
@@ -1913,7 +1493,8 @@ export async function createPackagedProject(includeResources: boolean = true): P
   }
 
   // Create project snapshot
-  const snapshot = await createProjectSnapshot()
+  const attachments = new Map<string, File>()
+  const snapshot = await createProjectSnapshot(undefined, attachments)
   
   // Create ZIP archive
   const zip = new JSZip()
@@ -1924,113 +1505,92 @@ export async function createPackagedProject(includeResources: boolean = true): P
   }
 
   // Add project JSON file
+  assertJsonStructureBounds(snapshot)
   const projectJson = JSON.stringify(snapshot, null, 2)
-  projectFolder.file('project.json', projectJson)
+  const metadataBytes = new Blob([projectJson]).size
+  if (metadataBytes > PROJECT_JSON_BOUNDS.maxJsonBytes) throw new Error('Project metadata exceeds 250 MiB.')
+  const sourceBytes = [...attachments.values()].reduce((size, file) => size + file.size, 0)
+  if (attachments.size + 6 > ZIP_ARCHIVE_BOUNDS.maxEntries || sourceBytes + metadataBytes > ZIP_ARCHIVE_BOUNDS.maxCompressedBytes) {
+    throw new Error('Project exceeds the ZIP size or file count limit.')
+  }
+  projectFolder.file('project.json', projectJson, { compression: 'STORE' })
+  for (const [path, file] of attachments) {
+    projectFolder.file(path, await file.arrayBuffer(), { compression: 'STORE' })
+  }
 
   if (includeResources) {
     // Collect resources
-    const resources = await collectSceneResources(viewer.scene, store)
+    const modelAttributions = collectModelAttributions(viewer.scene)
+    if (modelAttributions.length > 0) {
+      projectFolder.file(
+        'MODEL_ATTRIBUTIONS.txt',
+        formatModelAttributionNotice(modelAttributions)
+      )
+    }
     
     // Create folder structure
     const modelsFolder = projectFolder.folder('models')
-    const texturesFolder = projectFolder.folder('textures')
+    projectFolder.folder('textures')
     const hdrFolder = projectFolder.folder('hdr')
 
     // Add HDR file if available
-    if (resources.hdrFile) {
-      const hdrData = await resources.hdrFile.arrayBuffer()
-      const hdrFileName = resources.hdrFile.name || 'environment.hdr'
-      hdrFolder?.file(hdrFileName, hdrData)
-      
-      // Update HDR path in snapshot to be relative
-      if (snapshot.store.hdr.serialization?.type === 'embedded') {
-        snapshot.store.hdr.serialization = {
-          type: 'url',
-          url: `hdr/${hdrFileName}`
-        }
-      }
+    if (store.hdrFile) {
+      const hdrData = await store.hdrFile.arrayBuffer()
+      const hdrFileName = store.hdrFile.name || 'environment.hdr'
+      hdrFolder?.file(hdrFileName, hdrData, { compression: 'STORE' })
+
     }
 
-    // Note: Model files and textures are tricky because:
-    // 1. We don't have access to the original File objects after loading
-    // 2. They're converted to blob URLs or data URLs
-    // 
-    // For a complete solution, we would need to:
-    // - Store original File objects when loading models
-    // - Track texture sources and convert data URLs/blob URLs back to files
-    // - Or export the scene as GLB which includes embedded textures
-    
-    // For now, we'll add a README explaining the limitation
-    const readme = `# Project Package
-
-This project package contains:
-- project.json: Complete project configuration
-- hdr/: HDR environment files (if any)
-- models/: Model files should be placed here
-- textures/: Texture files should be placed here
-
-## Loading the Project
-
-1. Extract this ZIP file
-2. Place your model files in the models/ folder
-3. Place texture files in the textures/ folder (if needed)
-4. Load the project.json file in the viewer
-
-## Note
-
-Model files and textures are referenced by filename. Make sure:
-- Model files match the names stored in project.json
-- Texture files are in the textures/ folder with the same names as referenced
-- HDR files are in the hdr/ folder
-
-For best results, use the same folder structure when loading models as when saving.
-`
+    const readme = 'Open this ZIP directly with Load Project in 3D Viewer. Keep the archive intact to preserve its source assets.'
     projectFolder.file('README.txt', readme)
 
-    // Try to export scene as GLB (includes all models and textures)
-    try {
-      const exporter = new GLTFExporter()
-      
-      // Create a clean scene copy for export (exclude helpers, lights, etc.)
-      const exportScene = new THREE.Scene()
-      viewer.scene.children.forEach((child) => {
-        // Only export user-created objects (models, primitives, etc.)
-        if (
-          (child.userData.isModel || child.userData.isImportedModel || child.userData.isPolygon) &&
-          !(child instanceof THREE.Light) &&
-          !(child instanceof THREE.Camera) &&
-          child.type !== 'GridHelper' &&
-          child.type !== 'AxesHelper' &&
-          child.type !== 'TransformControls'
-        ) {
-          exportScene.add(child.clone())
-        }
-      })
-      
-      // Export scene to GLB
-      const glbData = await new Promise<ArrayBuffer>((resolve, reject) => {
-        exporter.parse(
-          exportScene,
-          (result) => {
-            if (result instanceof ArrayBuffer) {
-              resolve(result)
-            } else {
-              reject(new Error('GLTFExporter returned non-binary data'))
-            }
-          },
-          (error) => reject(error),
-          { binary: true, includeCustomExtensions: true, animations: [] }
-        )
-      })
-      
-      modelsFolder?.file('scene-export.glb', glbData)
-      projectFolder.file('scene-export-info.txt', `This GLB file contains the complete scene with all models and embedded textures.
-You can load this file instead of individual models to restore the scene.
-Note: This is an export and may not preserve all material modifications perfectly.
-For best results, use the project.json file to restore the exact project state.`)
-    } catch (error) {
-      console.warn('[ProjectPersistence] Failed to export scene as GLB:', error)
-      // Continue without GLB export - it's optional
+    // The editable archive already contains the original files. Limit the optional preview copy.
+    if (sourceBytes < 50 * 1024 * 1024) {
+      try {
+        const exporter = new GLTFExporter()
+
+        // Create a clean scene copy for export (exclude helpers, lights, etc.)
+        const exportScene = new THREE.Scene()
+        collectAuthoredSceneRoots(viewer.scene).forEach((child) => {
+          // Only export user-created objects (models, primitives, etc.)
+          if (
+            (child.userData.isModel || child.userData.isImportedModel || child.userData.isPolygon) &&
+            !(child instanceof THREE.Light) &&
+            !(child instanceof THREE.Camera) &&
+            child.type !== 'GridHelper' &&
+            child.type !== 'AxesHelper' &&
+            child.type !== 'TransformControls'
+          ) {
+            exportScene.add(cloneAuthoredRootForExport(child, viewer.scene))
+          }
+        })
+
+        // Export scene to GLB
+        const glbData = await new Promise<ArrayBuffer>((resolve, reject) => {
+          exporter.parse(
+            exportScene,
+            (result) => {
+              if (result instanceof ArrayBuffer) {
+                resolve(result)
+              } else {
+                reject(new Error('GLTFExporter returned non-binary data'))
+              }
+            },
+            (error) => reject(error),
+            { binary: true, includeCustomExtensions: true, animations: [] }
+          )
+        })
+
+        if (glbData.byteLength > ZIP_ARCHIVE_BOUNDS.maxEntryUncompressedBytes) throw new Error('Optional scene preview exceeds ZIP entry limit.')
+        modelsFolder?.file('scene-export.glb', glbData, { compression: 'STORE' })
+        projectFolder.file('scene-export-info.txt', `This GLB file contains the complete scene with all models and embedded textures.
+  You can load this file instead of individual models to restore the scene.
+  Note: This is an export and may not preserve all material modifications perfectly.
+  For best results, use the project.json file to restore the exact project state.`)
+      } catch (error) {
+        console.warn('[ProjectPersistence] Failed to export scene as GLB:', error)
+        // Continue without GLB export - it's optional
+      }
     }
   }
 
@@ -2041,6 +1601,7 @@ For best results, use the project.json file to restore the exact project state.`
     compressionOptions: { level: 6 } // Balance between size and speed
   })
 
+  if (zipBlob.size > ZIP_ARCHIVE_BOUNDS.maxCompressedBytes) throw new Error('Project ZIP exceeds the 512 MiB limit.')
   return zipBlob
 }
 
@@ -2048,13 +1609,16 @@ For best results, use the project.json file to restore the exact project state.`
  * Download project as packaged ZIP file (like 3DVista)
  * Uses File System Access API if available to choose folder
  */
-export async function downloadPackagedProject(includeResources: boolean = true, chooseFolder: boolean = false): Promise<void> {
+export async function downloadPackagedProject(includeResources: boolean = true, chooseFolder: boolean = false): Promise<boolean> {
   try {
     const zipBlob = await createPackagedProject(includeResources)
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
     const fileName = `viewer-project-${timestamp}.zip`
 
     // Use File System Access API if available and user wants to choose folder
+    if (chooseFolder && window.electronAPI?.saveProjectAs) {
+      return await window.electronAPI.saveProjectAs('zip', new Uint8Array(await zipBlob.arrayBuffer()))
+    }
     if (chooseFolder && 'showSaveFilePicker' in window) {
       try {
         const fileHandle = await (window as any).showSaveFilePicker({
@@ -2067,20 +1631,16 @@ export async function downloadPackagedProject(includeResources: boolean = true, 
           }]
         })
 
-        const writable = await fileHandle.createWritable()
-        await writable.write(zipBlob)
-        await writable.close()
+        await replaceFileAtomically(fileHandle, zipBlob)
         
         console.log(`[ProjectPersistence] ✅ Packaged project saved to: ${fileHandle.name}`)
-        return
+        return true
       } catch (error: any) {
-        // User cancelled or error occurred - fall back to download
-        if (error.name !== 'AbortError') {
-          console.warn('[ProjectPersistence] File System Access API failed, falling back to download:', error)
-        } else {
-          // User cancelled - don't show error
-          return
+        if (error.name === 'AbortError') {
+          return false
         }
+        console.error('[ProjectPersistence] Packaged project file was not replaced:', error)
+        throw error
       }
     }
 
@@ -2096,6 +1656,7 @@ export async function downloadPackagedProject(includeResources: boolean = true, 
     URL.revokeObjectURL(url)
     
     console.log('[ProjectPersistence] ✅ Packaged project downloaded')
+    return true
   } catch (error) {
     console.error('[ProjectPersistence] ❌ Failed to create packaged project:', error)
     throw error
@@ -2224,91 +1785,121 @@ const restoreHdr = async (hdr: SavedProject['store']['hdr']) => {
 /**
  * Prompt user to load missing files automatically
  */
+function createProjectLoadAbortError(message: string): Error {
+  const error = new Error(message)
+  error.name = 'AbortError'
+  return error
+}
+
+function isProjectLoadAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === 'object' &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  )
+}
+
 async function promptForMissingFiles(
   missingFiles: Array<{ fileName: string; savedObject: SavedSceneObject }>,
-  viewer: any,
-  snapshot: SavedProject
+  viewer: any
 ): Promise<void> {
   if (missingFiles.length === 0) return
-  
-  console.log(`[ProjectPersistence] 🔄 Automatically prompting for ${missingFiles.length} missing file(s)...`)
-  
-  try {
-    // Try to use File System Access API first (better UX)
-    const anyWindow = window as typeof window & {
-      showOpenFilePicker?: (options?: any) => Promise<FileSystemFileHandle[]>
+
+  console.log(`[ProjectPersistence] Automatically prompting for ${missingFiles.length} missing file(s)...`)
+
+  const loadCompleteSelection = async (files: File[]): Promise<void> => {
+    const loadedCount = await loadMissingFiles(files, missingFiles, viewer)
+    if (loadedCount !== missingFiles.length) {
+      throw new Error(
+        `Project recovery restored ${loadedCount} of ${missingFiles.length} missing model(s); previous project preserved`
+      )
     }
-    
-    if (anyWindow.showOpenFilePicker) {
-      try {
-        const handles = await anyWindow.showOpenFilePicker({
-          multiple: true,
-          types: [{
-            description: '3D Model Files',
-            accept: {
-              'model/gltf-binary': ['.glb'],
-              'model/gltf+json': ['.gltf'],
-              'model/fbx': ['.fbx'],
-              'model/obj': ['.obj'],
-              'model/stl': ['.stl'],
-              'model/ply': ['.ply'],
-              'application/octet-stream': ['.splat', '.ksplat'],
-              'model/3mf': ['.3mf'],
-              'model/vnd.collada+xml': ['.dae']
-            }
-          }]
-        })
-        
-        const files: File[] = []
-        for (const handle of handles) {
-          if (handle.kind === 'file') {
-            const file = await handle.getFile()
-            files.push(file)
-          }
-        }
-        
-        if (files.length > 0) {
-          await loadMissingFiles(files, missingFiles, viewer, snapshot)
-          return
-        }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          console.log('[ProjectPersistence] User cancelled file picker')
-          return
-        }
-        console.warn('[ProjectPersistence] File System Access API failed, using fallback:', err)
+  }
+
+  const anyWindow = window as typeof window & {
+    showOpenFilePicker?: (options?: any) => Promise<FileSystemFileHandle[]>
+  }
+
+  if (anyWindow.showOpenFilePicker) {
+    let handles: FileSystemFileHandle[] | null = null
+    try {
+      handles = await anyWindow.showOpenFilePicker({
+        multiple: true,
+        types: [{
+          description: '3D Model Files',
+          accept: MODEL_FILE_PICKER_ACCEPT
+        }]
+      })
+    } catch (error) {
+      if (isProjectLoadAbortError(error)) {
+        console.log('[ProjectPersistence] User cancelled missing-file recovery')
+        throw error
       }
+      console.warn('[ProjectPersistence] File System Access API failed, using fallback:', error)
     }
-    
-    // Fallback: Create a hidden file input and trigger it
+
+    if (handles) {
+      const files: File[] = []
+      for (const handle of handles) {
+        if (handle.kind === 'file') {
+          files.push(await handle.getFile())
+        }
+      }
+      if (files.length === 0) {
+        throw createProjectLoadAbortError('Project load cancelled while selecting missing model files')
+      }
+      await loadCompleteSelection(files)
+      return
+    }
+  }
+
+  const files = await new Promise<File[]>((resolve, reject) => {
     const input = document.createElement('input')
     input.type = 'file'
     input.multiple = true
-    input.accept = '.glb,.gltf,.fbx,.obj,.stl,.ply,.splat,.ksplat,.3mf,.dae'
+    input.accept = MODEL_FILE_INPUT_ACCEPT
     input.style.display = 'none'
-    
-    input.onchange = async (e) => {
-      const target = e.target as HTMLInputElement
-      if (target.files && target.files.length > 0) {
-        const files = Array.from(target.files)
-        await loadMissingFiles(files, missingFiles, viewer, snapshot)
-      }
-      document.body.removeChild(input)
+    let settled = false
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+
+    const cleanup = () => {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+      if (document.body.contains(input)) document.body.removeChild(input)
     }
-    
+    const finish = (callback: () => void) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback()
+    }
+
+    input.addEventListener('change', () => {
+      const selection = input.files ? Array.from(input.files) : []
+      if (selection.length > 0) {
+        finish(() => resolve(selection))
+      } else {
+        finish(() => reject(
+          createProjectLoadAbortError('Project load cancelled while selecting missing model files')
+        ))
+      }
+    }, { once: true })
+    input.addEventListener('cancel', () => {
+      finish(() => reject(
+        createProjectLoadAbortError('Project load cancelled while selecting missing model files')
+      ))
+    }, { once: true })
+
+    timeoutId = setTimeout(() => {
+      finish(() => reject(
+        createProjectLoadAbortError('Project load timed out while selecting missing model files')
+      ))
+    }, 60000)
     document.body.appendChild(input)
     input.click()
-    
-    // Clean up if user doesn't select files (timeout after 1 minute)
-    setTimeout(() => {
-      if (document.body.contains(input)) {
-        document.body.removeChild(input)
-        console.log('[ProjectPersistence] File picker timeout - user did not select files')
-      }
-    }, 60000)
-  } catch (error) {
-    console.error('[ProjectPersistence] Failed to prompt for missing files:', error)
-  }
+  })
+
+  await loadCompleteSelection(files)
 }
 
 /**
@@ -2317,9 +1908,8 @@ async function promptForMissingFiles(
 async function loadMissingFiles(
   selectedFiles: File[],
   missingFiles: Array<{ fileName: string; savedObject: SavedSceneObject }>,
-  viewer: any,
-  snapshot: SavedProject
-): Promise<void> {
+  viewer: any
+): Promise<number> {
   console.log(`[ProjectPersistence] Loading ${selectedFiles.length} selected file(s) for ${missingFiles.length} missing model(s)...`)
   
   // Create a map of filename -> saved object for quick lookup
@@ -2357,9 +1947,10 @@ async function loadMissingFiles(
   
   if (filesToLoad.length === 0) {
     console.warn('[ProjectPersistence] ⚠️ No selected files matched missing models. Please ensure filenames match.')
-    return
+    return 0
   }
-  
+
+  let loadedCount = 0
   // Load files and restore transformations
   for (const { file, savedObject } of filesToLoad) {
     try {
@@ -2399,6 +1990,8 @@ async function loadMissingFiles(
         obj.scale.set(savedObject.scale.x, savedObject.scale.y, savedObject.scale.z)
       }
       obj.visible = savedObject.visible !== false
+      applySavedHierarchyInPlace(obj, savedObject.children)
+      applySavedMaterialsToHierarchy(obj, savedObject.children)
       
       // Restore name and UUID
       if (savedObject.name) {
@@ -2407,6 +2000,12 @@ async function loadMissingFiles(
       if (savedObject.id) {
         obj.uuid = savedObject.id
       }
+      obj.userData.instanceId =
+        (typeof savedObject.instanceId === 'string' && savedObject.instanceId.trim() !== ''
+          ? savedObject.instanceId
+          : null) ||
+        ensureInstanceId(obj.userData, savedObject.id || obj.uuid)
+      obj.userData._restoredFromProject = true
       
       // Register file in registry
       fileRegistry.registerModelFile(savedObject.fileName || file.name, file)
@@ -2431,12 +2030,14 @@ async function loadMissingFiles(
       }
       
       console.log(`[ProjectPersistence] ✅ Successfully loaded and restored "${file.name}"`)
+      loadedCount++
     } catch (error) {
       console.error(`[ProjectPersistence] ❌ Failed to load file "${file.name}":`, error)
     }
   }
   
-  console.log(`[ProjectPersistence] ✅ Loaded ${filesToLoad.length} missing file(s)`)
+  console.log(`[ProjectPersistence] Loaded ${loadedCount} missing file(s)`)
+  return loadedCount
 }
 
 const restoreCameraViews = (views: SavedProject['store']['cameraViews'], thumbnails?: SavedProject['store']['cameraViewThumbnails']) => {
@@ -2606,11 +2207,13 @@ const applyCameraBounds = (snapshot: SavedProject['store']['cameraBounds'] | und
 }
 
 // Restore material from saved data
-const restoreMaterial = (saved: SavedMaterial): THREE.Material => {
+const restoreMaterial = (saved: SavedMaterial, source?: THREE.Material, cache = new Map<string, THREE.Texture>()): THREE.Material => {
   let material: THREE.Material
 
   // Create material based on type
-  if (saved.type.includes('Physical')) {
+  if (source?.type === saved.type) {
+    material = source.clone()
+  } else if (saved.type.includes('Physical')) {
     material = new THREE.MeshPhysicalMaterial()
   } else if (saved.type.includes('Standard')) {
     material = new THREE.MeshStandardMaterial()
@@ -2669,26 +2272,48 @@ const restoreMaterial = (saved: SavedMaterial): THREE.Material => {
     }
   }
 
-  // Restore ALL texture maps (not just map)
-  const textureProperties = [
-    'map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap',
-    'bumpMap', 'displacementMap', 'alphaMap', 'lightMap', 'clearcoatMap',
-    'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap',
-    'sheenRoughnessMap', 'transmissionMap', 'thicknessMap', 'specularMap',
-    'specularIntensityMap', 'specularColorMap'
-  ]
-
-  for (const prop of textureProperties) {
-    if ((saved as any)[prop] && prop in material) {
-    try {
-      const textureLoader = new THREE.TextureLoader()
-        const texture = textureLoader.load((saved as any)[prop])
-        ;(material as any)[prop] = texture
-      material.needsUpdate = true
-    } catch (e) {
-        console.warn(`[ProjectPersistence] Failed to restore texture ${prop}:`, e)
-      }
+  for (const slot of textureSlots) {
+    if (!(slot in material)) continue
+    const ref = saved[slot]
+    const sampler = saved.textureSettings?.[slot]
+    const original = (source as any)?.[slot] as THREE.Texture | undefined
+    if (!ref) {
+      if (saved.textureSettings) (material as any)[slot] = null
+      continue
     }
+    const cacheKey = sampler?.id ?? ref
+    let texture = cache.get(cacheKey)
+    if (!texture) {
+      if (ref === 'source' || ref.startsWith('texture:')) {
+        if (!original) throw new Error('Project source texture unavailable: ' + slot)
+        texture = original
+        if (sampler && JSON.stringify({ ...textureSettings(original), id: sampler.id }) !== JSON.stringify(sampler)) {
+          texture = original.clone()
+        }
+      } else {
+        texture = new THREE.TextureLoader().load(ref)
+      }
+      const settings = sampler ?? (original && textureSettings(original))
+      if (settings) {
+        texture.flipY = settings.flipY
+        texture.colorSpace = settings.colorSpace
+        texture.channel = settings.channel
+        texture.wrapS = settings.wrapS
+        texture.wrapT = settings.wrapT
+        texture.repeat.fromArray(settings.repeat)
+        texture.offset.fromArray(settings.offset)
+        texture.center.fromArray(settings.center)
+        texture.rotation = settings.rotation
+        texture.magFilter = settings.magFilter
+        texture.minFilter = settings.minFilter
+        texture.anisotropy = settings.anisotropy
+        texture.matrixAutoUpdate = settings.matrixAutoUpdate
+        texture.matrix.fromArray(settings.matrix)
+        texture.needsUpdate = true
+      }
+      cache.set(cacheKey, texture)
+    }
+    ;(material as any)[slot] = texture
   }
 
   material.needsUpdate = true
@@ -2700,8 +2325,9 @@ const applySavedMaterialsToHierarchy = (
   liveRoot: THREE.Object3D,
   savedChildren: SavedSceneObject[] | undefined
 ): void => {
-  applySavedMaterialsInPlace(liveRoot, savedChildren as any, (saved) =>
-    restoreMaterial(saved as SavedMaterial)
+  const cache = new Map<string, THREE.Texture>()
+  applySavedMaterialsInPlace(liveRoot, savedChildren as any, (saved, original) =>
+    restoreMaterial(saved as SavedMaterial, original, cache)
   )
 }
 
@@ -2766,7 +2392,7 @@ const restoreSceneObject = async (
         console.log(`[ProjectPersistence] Loading instance for "${saved.fileName}" (instanceId: ${saved.instanceId || saved.id || 'none'})`)
         
         // Model not found - try to load from embedded file data or registry
-        const modelFile = fileRegistry.getModelFile(saved.fileName)
+        const modelFile = fileRegistry.getModelFile(saved.assetId ?? saved.fileName, Boolean(saved.assetId))
         if (modelFile) {
           try {
             // Validate file before loading
@@ -2781,146 +2407,33 @@ const restoreSceneObject = async (
             
             // CRITICAL: For GLTF files, check if they reference external .bin files and textures
             // If so, we need to set up URL modifiers to handle these file requests
-            let binFileMap: Map<string, File> | undefined
-            let textureFileMap: Map<string, File> | undefined
+            const dependencyFiles = new Map<string, File>()
+            const project = (viewer as any).lastLoadedSnapshot as SavedProject | undefined
+            for (const entry of project?.store.modelFiles ?? []) {
+              if (saved.assetId && entry.dependencyOf === saved.assetId) {
+                const backing = fileRegistry.getModelFile(scopedFileKey(entry), true)
+                if (backing) dependencyFiles.set(entry.fileName, backing)
+              }
+            }
             if (saved.fileName.toLowerCase().endsWith('.gltf')) {
               try {
-                // Read the GLTF JSON to find buffer references
-                const gltfText = await modelFile.text()
-                const gltfJson = JSON.parse(gltfText)
-                
-                // Check if there are external buffer references
-                if (gltfJson.buffers && Array.isArray(gltfJson.buffers)) {
-                  binFileMap = new Map()
-                  for (const buffer of gltfJson.buffers) {
-                    if (buffer.uri && !buffer.uri.startsWith('data:')) {
-                      // External .bin file referenced
-                      const binFileName = buffer.uri.split('/').pop() || buffer.uri
-                      // Try to find the .bin file in the registry or snapshot
-                      const binFile = fileRegistry.getModelFile(binFileName)
-                      if (binFile) {
-                        binFileMap.set(binFileName, binFile)
-                        console.log(`[ProjectPersistence] Found referenced .bin file: ${binFileName}`)
-                      } else {
-                        // Check if it's in the snapshot's modelFiles
-                        const snapshot = (viewer as any).lastLoadedSnapshot as SavedProject | undefined
-                        if (snapshot?.store?.modelFiles) {
-                          const binFileEntry = snapshot.store.modelFiles.find(f => f.fileName === binFileName)
-                          if (binFileEntry?.fileData) {
-                            // Restore the .bin file
-                            try {
-                              const cleanBase64 = binFileEntry.fileData.trim().replace(/\s/g, '')
-                              const arrayBuffer = base64ToArrayBuffer(cleanBase64)
-                              const binFile = new File([arrayBuffer], binFileName, { 
-                                type: 'application/octet-stream',
-                                lastModified: Date.now()
-                              })
-                              fileRegistry.registerModelFile(binFileName, binFile)
-                              binFileMap.set(binFileName, binFile)
-                              console.log(`[ProjectPersistence] ✅ Restored referenced .bin file: ${binFileName}`)
-                            } catch (binError) {
-                              console.warn(`[ProjectPersistence] Failed to restore .bin file ${binFileName}:`, binError)
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
+                const gltf = JSON.parse(await modelFile.text())
+                for (const { uri } of [...(gltf.buffers ?? []), ...(gltf.images ?? [])]) {
+                  if (typeof uri !== 'string' || uri.startsWith('data:')) continue
+                  const file = dependencyFiles.get(uri) ?? (!saved.assetId ? fileRegistry.getModelFile(uri) : undefined)
+                  if (!file) throw new Error('Missing required file: ' + uri)
+                  dependencyFiles.set(uri, file)
                 }
-                
-                // Check if there are external image references (textures)
-                if (gltfJson.images && Array.isArray(gltfJson.images)) {
-                  textureFileMap = new Map()
-                  const snapshot = (viewer as any).lastLoadedSnapshot as SavedProject | undefined
-                  for (const image of gltfJson.images) {
-                    // Only process images with URI (external files), skip bufferView (embedded) and data URIs
-                    if (image.uri && !image.uri.startsWith('data:') && image.bufferView === undefined) {
-                      // Store both the original path and the filename for matching
-                      const texturePath = image.uri // e.g., "images/texture.jpg"
-                      const textureFileName = texturePath.split('/').pop() || texturePath // e.g., "texture.jpg"
-                      
-                      // Try to find the texture file in the registry or snapshot
-                      // First try by filename (most common case)
-                      let textureFile = fileRegistry.getModelFile(textureFileName)
-                      
-                      // If not found by filename, try to find by full path in snapshot
-                      if (!textureFile && snapshot?.store?.modelFiles) {
-                        // Try exact filename match first
-                        let textureFileEntry = snapshot.store.modelFiles.find(f => f.fileName === textureFileName)
-                        
-                        // If not found, try matching by any file that ends with the same filename
-                        if (!textureFileEntry) {
-                          textureFileEntry = snapshot.store.modelFiles.find(f => {
-                            const fName = f.fileName.split('/').pop() || f.fileName
-                            return fName === textureFileName
-                          })
-                        }
-                        
-                        if (textureFileEntry?.fileData) {
-                          // Restore the texture file
-                          try {
-                            const cleanBase64 = textureFileEntry.fileData.trim().replace(/\s/g, '')
-                            const arrayBuffer = base64ToArrayBuffer(cleanBase64)
-                            // Determine MIME type from file extension
-                            const ext = textureFileName.split('.').pop()?.toLowerCase()
-                            let mimeType = 'image/png'
-                            if (ext === 'jpg' || ext === 'jpeg') mimeType = 'image/jpeg'
-                            else if (ext === 'png') mimeType = 'image/png'
-                            else if (ext === 'webp') mimeType = 'image/webp'
-                            textureFile = new File([arrayBuffer], textureFileName, { 
-                              type: mimeType,
-                              lastModified: Date.now()
-                            })
-                            fileRegistry.registerModelFile(textureFileName, textureFile)
-                            console.log(`[ProjectPersistence] ✅ Restored referenced texture file: ${textureFileName}`)
-                          } catch (textureError) {
-                            console.warn(`[ProjectPersistence] Failed to restore texture file ${textureFileName}:`, textureError)
-                          }
-                        }
-                      }
-                      
-                      if (textureFile) {
-                        // Store with both the original path and filename for flexible matching
-                        textureFileMap.set(texturePath, textureFile) // Store with original path
-                        textureFileMap.set(textureFileName, textureFile) // Also store with filename for fallback
-                        console.log(`[ProjectPersistence] Found referenced texture file: ${texturePath} (${textureFileName})`)
-                      } else {
-                        console.warn(`[ProjectPersistence] ⚠️ GLTF references texture "${texturePath}" but file not found`)
-                      }
-                    }
-                  }
-                }
-              } catch (gltfParseError) {
-                console.warn(`[ProjectPersistence] Could not parse GLTF to find .bin files:`, gltfParseError)
+              } catch (error) {
+                throw new ProjectScenePreservedError('Project model "' + saved.fileName + '" could not be read (' + String(error) + '). The current scene was not replaced.')
               }
             }
-            
-            // DATA-3: pass .bin / texture Files into loadModel so a per-load
-            // LoadingManager owns URL mapping + Blob URL lifetime (no global manager).
-            const dependencyFiles = new Map<string, File>()
-            if (binFileMap && binFileMap.size > 0) {
-              for (const [binFileName, binFile] of binFileMap.entries()) {
-                dependencyFiles.set(binFileName, binFile)
-                console.log(`[ProjectPersistence] Queued .bin dependency for scoped load: ${binFileName}`)
-              }
-            }
-            if (textureFileMap && textureFileMap.size > 0) {
-              for (const [texturePath, textureFile] of textureFileMap.entries()) {
-                dependencyFiles.set(texturePath, textureFile)
-              }
-              console.log(`[ProjectPersistence] Queued ${textureFileMap.size} texture path(s) for scoped load`)
-            }
-
-            // Try to load the model with timeout
-            const loadPromise = loadModel({
+            // loadModel owns the cancellable operation timeout. Do not race it
+            // with an uncancelled timer, which could publish a late model.
+            const loadedModel = await loadModel({
               file: modelFile,
               textureFiles: dependencyFiles.size > 0 ? dependencyFiles : undefined
             })
-            const timeoutPromise = new Promise<never>((_, reject) => {
-              setTimeout(() => reject(new Error('Model loading timeout (30s)')), 30000)
-            })
-            
-            const loadedModel = await Promise.race([loadPromise, timeoutPromise])
             
             if (loadedModel && loadedModel.scene) {
               obj = loadedModel.scene
@@ -2941,6 +2454,7 @@ const restoreSceneObject = async (
               obj.userData.isModel = true
               obj.userData.isImportedModel = true
               obj.userData.fileName = saved.fileName
+              obj.userData.projectAssetId = saved.assetId
               // Store fileUrl if available (for future saves)
               if (saved.fileUrl) {
                 obj.userData.fileUrl = saved.fileUrl
@@ -2980,6 +2494,7 @@ const restoreSceneObject = async (
               return null
             }
           } catch (error: any) {
+            if (error instanceof ProjectScenePreservedError) throw error
             console.error(`[ProjectPersistence] Error loading embedded model file ${saved.fileName}:`, error)
             // Provide more diagnostic information
             if (error.message?.includes('typed array') || error.message?.includes('Invalid typed array length')) {
@@ -2989,7 +2504,7 @@ const restoreSceneObject = async (
               console.error(`[ProjectPersistence] File name: ${modelFile.name}`)
               
               // Try to diagnose the issue
-              const fileFromRegistry = fileRegistry.getModelFile(saved.fileName)
+              const fileFromRegistry = fileRegistry.getModelFile(saved.assetId ?? saved.fileName, Boolean(saved.assetId))
               if (fileFromRegistry) {
                 console.error(`[ProjectPersistence] File in registry size: ${fileFromRegistry.size} bytes`)
                 console.error(`[ProjectPersistence] File in registry type: ${fileFromRegistry.type}`)
@@ -3023,12 +2538,13 @@ const restoreSceneObject = async (
                 fileSize: modelFile?.size
               })
             }
-            return null
+            throw new ProjectScenePreservedError(
+              `Project model "${saved.fileName}" could not be opened (${error?.message || 'invalid file data'}). The current scene was not replaced.`
+            )
           }
         } else {
           // Model file not found in registry - try to load from URL if available
-          const modelFileUrls = (fileRegistry as any).modelFileUrls as Map<string, string> | undefined
-          const fileUrl = modelFileUrls?.get(saved.fileName) || saved.fileUrl
+          const fileUrl = fileRegistry.getModelFileUrl(saved.fileName) || saved.fileUrl
           
           if (fileUrl) {
             try {
@@ -3060,21 +2576,10 @@ const restoreSceneObject = async (
                 if (saved.name) {
                   obj.name = saved.name
                 }
-                // IMPORTANT: Try to fetch and register the file for future saves
-                // This allows us to embed it in future project saves
-                if (fileUrl && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://'))) {
-                  try {
-                    const response = await fetch(fileUrl)
-                    if (response.ok) {
-                      const blob = await response.blob()
-                      const file = new File([blob], saved.fileName, { type: blob.type || 'application/octet-stream' })
-                      fileRegistry.registerModelFile(saved.fileName, file)
-                      console.log(`[ProjectPersistence] ✅ Registered model file from URL for future saves: ${saved.fileName}`)
-                    }
-                  } catch (fetchError) {
-                    // Non-critical - file is loaded, just can't register it
-                    console.debug(`[ProjectPersistence] Could not register file from URL (non-critical):`, fetchError)
-                  }
+                // Retain the bytes already transferred by loadModel for future saves.
+                if (loadedModel.sourceFile) {
+                  fileRegistry.registerModelFile(saved.fileName, loadedModel.sourceFile)
+                  console.log(`[ProjectPersistence] ✅ Registered loaded model bytes for future saves: ${saved.fileName}`)
                 }
                 // IMPORTANT: loadModel doesn't add to scene automatically, so we'll add it in restoreSceneObjects
                 // Mark as not existing so it gets added to scene
@@ -3106,9 +2611,9 @@ const restoreSceneObject = async (
               pathsToTry.push(fileUrl)
               
               // If it's an absolute Windows path, try to convert to relative
-              const windowsPathMatch = fileUrl.match(/^([A-Za-z]):[\/\\](.+)$/i)
+              const windowsPathMatch = fileUrl.match(/^([A-Za-z]):[/\\](.+)$/i)
               if (windowsPathMatch) {
-                const [, drive, path] = windowsPathMatch
+                const path = windowsPathMatch[2]
                 const normalizedPath = path.replace(/\\/g, '/')
                 // Try relative path from root
                 pathsToTry.push('/' + normalizedPath)
@@ -3162,6 +2667,9 @@ const restoreSceneObject = async (
                 
                 if (loadedModel && loadedModel.scene) {
                   obj = loadedModel.scene
+                  if (loadedModel.sourceFile) {
+                    fileRegistry.registerModelFile(saved.fileName, loadedModel.sourceFile)
+                  }
                   // Mark as imported model
                   obj.userData.isModel = true
                   obj.userData.isImportedModel = true
@@ -3365,7 +2873,7 @@ const restoreSceneObject = async (
       // Restore materials if it's a mesh (always restore, even for existing objects to apply material modifications)
       if (obj instanceof THREE.Mesh && saved.materials.length > 0) {
         if (saved.materials.length === 1) {
-          const restoredMat = restoreMaterial(saved.materials[0])
+          const restoredMat = restoreMaterial(saved.materials[0], Array.isArray(obj.material) ? obj.material[0] : obj.material)
           // If it's an existing object, we need to update the material in place or replace it
           if (isExistingObject && obj.material) {
             // Update existing material properties
@@ -3391,7 +2899,9 @@ const restoreSceneObject = async (
             obj.material = restoredMat
           }
         } else {
-          obj.material = saved.materials.map(m => restoreMaterial(m))
+          const previous = Array.isArray(obj.material) ? obj.material : [obj.material]
+          const cache = new Map<string, THREE.Texture>()
+          obj.material = saved.materials.map((m, index) => restoreMaterial(m, previous[index], cache))
         }
       }
 
@@ -3418,6 +2928,7 @@ const restoreSceneObject = async (
       }
     }
   } catch (error) {
+    if (error instanceof ProjectScenePreservedError) throw error
     console.error(`[ProjectPersistence] Failed to restore object "${saved.name}":`, error)
     return null
   }
@@ -3452,9 +2963,15 @@ const restoreSceneObjects = async (
   const stagedRoots: THREE.Object3D[] = []
   let restoredCount = 0
   let failedCount = 0
+  let unrecoverableImportedFailureCount = 0
   const failedObjects: Array<{ name: string; fileName?: string; error?: string }> = []
 
   console.log(`[ProjectPersistence] Starting restoration of ${savedObjects.length} object(s)...`)
+  // The flag means "restored during this pass". A previous open leaves it set,
+  // and a later corrupt file would otherwise reuse the live model and report success.
+  scene.traverse((obj) => {
+    if (obj.userData?._restoredFromProject) delete obj.userData._restoredFromProject
+  })
 
   try {
     for (let i = 0; i < savedObjects.length; i++) {
@@ -3474,22 +2991,26 @@ const restoreSceneObjects = async (
           }
 
           if (obj.userData.isModel || obj.userData.isImportedModel) {
-            obj.visible = true
             let meshCount = 0
             obj.traverse((child) => {
               if (child instanceof THREE.Mesh) {
                 meshCount++
-                child.visible = true
               }
             })
             console.log(
-              `[ProjectPersistence] Staged model "${saved.name || saved.fileName || 'unnamed'}" (${meshCount} mesh(es))`
+              `[ProjectPersistence] Staged model "${saved.name || saved.fileName || 'unnamed'}" (${meshCount} mesh(es), visible: ${obj.visible})`
             )
           }
 
           restoredCount++
         } else {
           failedCount++
+          const isRecoverableMissingFile = missingFiles.some(
+            ({ savedObject }) => savedObject === saved
+          )
+          if (saved.type === 'imported' && !isRecoverableMissingFile) {
+            unrecoverableImportedFailureCount++
+          }
           const errorMsg = `Failed to restore object: ${saved.name || saved.fileName || 'unnamed'}`
           console.warn(`[ProjectPersistence] ⚠️ ${errorMsg}`)
           failedObjects.push({
@@ -3499,7 +3020,11 @@ const restoreSceneObjects = async (
           })
         }
       } catch (error) {
+        if (error instanceof ProjectScenePreservedError) throw error
         failedCount++
+        if (saved.type === 'imported') {
+          unrecoverableImportedFailureCount++
+        }
         const errorMsg = error instanceof Error ? error.message : String(error)
         console.error(
           `[ProjectPersistence] ❌ Error restoring object "${saved.name || saved.fileName || 'unnamed'}":`,
@@ -3513,16 +3038,34 @@ const restoreSceneObjects = async (
       }
     }
 
-    // DATA-2: If nothing could be restored, keep the previous scene usable.
-    if (savedObjects.length > 0 && restoredCount === 0) {
-      discardStagedSceneRoots(scene, stagedRoots)
-      throw new Error(
-        'Project scene restore failed: no objects could be restored; previous scene preserved'
+    // A decoder/loader failure is not a valid partial project, even when sibling roots
+    // staged successfully. Abort before commit so the outer transaction can roll back.
+    if (unrecoverableImportedFailureCount > 0) {
+      const detail = failedObjects
+        .map((failed) => failed.fileName || failed.name)
+        .filter(Boolean)
+        .slice(0, 6)
+        .join(', ')
+      throw new ProjectScenePreservedError(
+        `Project was not opened because ${unrecoverableImportedFailureCount} model(s) could not be restored${detail ? ` (${detail})` : ''}. The current scene was not replaced.`
+      )
+    }
+
+    // Missing assets are a recoverable state: commit the snapshot's empty staging set,
+    // then let applyProjectSnapshot open the existing missing-file picker. A hard load
+    // failure with no recoverable filename still aborts and preserves the previous scene.
+    if (savedObjects.length > 0 && restoredCount === 0 && missingFiles.length === 0) {
+      throw new ProjectScenePreservedError(
+        'Project was not opened because no objects could be restored. The current scene was not replaced.'
       )
     }
 
     // Atomic commit: only now remove previous roots / attach staged ones.
     commitSceneObjectSwap(scene, previousRoots, stagedRoots)
+    // The empty-state overlay reads the live scene only when sceneRevision changes.
+    // applyProjectObjects bumps that revision before these roots exist, so publish
+    // the committed scene or a restored model stays hidden behind "No model loaded".
+    useAppStore.getState().markSceneRevision()
     console.log(
       `[ProjectPersistence] ✅ Atomic scene swap committed (${stagedRoots.length} root(s), removed ${previousRoots.filter((r) => !stagedRoots.includes(r)).length})`
     )
@@ -3675,62 +3218,6 @@ const restoreSceneObjects = async (
     }, 100)
   }
   
-  // CRITICAL: If models are loaded but not visible, try to frame the main model (not every child)
-  // Only frame top-level models (direct children of scene), not individual child objects
-  if (visibleModelCount > 0 && viewer && (viewer as any).frameObject) {
-    setTimeout(() => {
-      // Find the main model (top-level scene child, not nested children)
-      let mainModel: THREE.Object3D | null = null
-      
-      // First, try to find a model that's a direct child of the scene
-      for (const child of scene.children) {
-        if ((child.userData.isModel || child.userData.isImportedModel) && child.visible) {
-          // Check if it's actually a model scene (has meshes or groups)
-          let hasContent = false
-          child.traverse((obj) => {
-            if (obj instanceof THREE.Mesh || (obj instanceof THREE.Group && obj.children.length > 0)) {
-              hasContent = true
-            }
-          })
-          
-          if (hasContent) {
-            mainModel = child
-            break
-          }
-        }
-      }
-      
-      // If no direct child model found, find the largest model by mesh count
-      if (!mainModel) {
-        let maxMeshes = 0
-        scene.traverse((obj) => {
-          if ((obj.userData.isModel || obj.userData.isImportedModel) && obj.visible && !obj.parent?.userData.isModel) {
-            let meshCount = 0
-            obj.traverse((child) => {
-              if (child instanceof THREE.Mesh) meshCount++
-            })
-            if (meshCount > maxMeshes) {
-              maxMeshes = meshCount
-              mainModel = obj
-            }
-          }
-        })
-      }
-      
-      // Frame only the main model
-      if (mainModel) {
-        try {
-          (viewer as any).frameObject(mainModel)
-          console.log(`[ProjectPersistence] ✅ Framed main model "${mainModel.name || 'unnamed'}" in viewport`)
-        } catch (frameError) {
-          console.warn(`[ProjectPersistence] Could not frame main model:`, frameError)
-        }
-      } else {
-        console.warn(`[ProjectPersistence] ⚠️ No main model found to frame`)
-      }
-    }, 500)
-  }
-  
   // Return missing files for automatic loading
   return missingFiles
 }
@@ -3742,24 +3229,76 @@ export function isProjectCurrentlyLoading(): boolean {
   return isProjectLoading
 }
 
-export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void> {
+type StorageValueSnapshot = {
+  available: boolean
+  value: string | null
+}
+
+const captureStorageValue = (key: string): StorageValueSnapshot => {
+  try {
+    if (typeof localStorage === 'undefined') return { available: false, value: null }
+    return { available: true, value: localStorage.getItem(key) }
+  } catch {
+    return { available: false, value: null }
+  }
+}
+
+const restoreStorageValue = (key: string, snapshot: StorageValueSnapshot): void => {
+  if (!snapshot.available || typeof localStorage === 'undefined') return
+  if (snapshot.value === null) {
+    localStorage.removeItem(key)
+  } else {
+    localStorage.setItem(key, snapshot.value)
+  }
+}
+
+function scopedFileKey(entry: NonNullable<SavedProject['store']['modelFiles']>[number]) {
+  return entry.assetId ?? (entry.dependencyOf ? JSON.stringify([entry.dependencyOf, entry.fileName]) : entry.fileName)
+}
+
+export async function applyProjectSnapshot(snapshot: SavedProject, attachments: ReadonlyMap<string, File> = new Map()): Promise<void> {
   if (
     snapshot.version !== 1 &&
     snapshot.version !== 2 &&
     snapshot.version !== 3 &&
     snapshot.version !== 4 &&
     snapshot.version !== 5 &&
-    snapshot.version !== 6
+    snapshot.version !== 6 && snapshot.version !== 7
   ) {
     throw new Error(`Unsupported project snapshot version: ${snapshot.version}`)
   }
   
+  let viewer = getSharedViewer()
+  for (let attempt = 0; !viewer && attempt < 50; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+    viewer = getSharedViewer()
+  }
+  if (!viewer) throw new Error('Could not open the project because the 3D viewport is unavailable. Your scene was preserved.')
+  const previousStoreState = useAppStore.getState()
+  const previousFileRegistryState = fileRegistry.captureState()
+  const previousMenuStorage = captureStorageValue(MENU_STORAGE_KEY)
+  const previousHotspotStorage = captureStorageValue(HOTSPOTS_STORAGE_KEY)
+  const previousProjectRoots = viewer
+    ? collectProjectOwnedSceneRoots(viewer.scene)
+    : []
+  const previousCameraState = viewer && typeof viewer.getCameraState === 'function'
+    ? viewer.getCameraState()
+    : null
+  const hadPreviousSnapshot = Boolean(
+    viewer && Object.prototype.hasOwnProperty.call(viewer, 'lastLoadedSnapshot')
+  )
+  const previousLoadedSnapshot = viewer ? (viewer as any).lastLoadedSnapshot : undefined
+
   // Set flag to prevent auto-loading during project restoration
   isProjectLoading = true
+
+  try {
+  // A project owns its own asset namespace. Clear stale same-name files and URLs before
+  // registering this snapshot; the catch path restores the prior namespace on failure.
+  fileRegistry.clear()
   // LIFE-1: abort in-flight viewer imports so they cannot attach after restore begins
   bumpViewerSessionGeneration('project restore started')
 
-  try {
   const setMenuLayout = useAppStore.getState().setMenuLayout
   const saveMenuLayout = useAppStore.getState().saveMenuLayoutToStorage
 
@@ -3824,27 +3363,24 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
   
   restoreCameraViews(snapshot.store.cameraViews, snapshot.store.cameraViewThumbnails)
 
-  // Restore hotspots (version 4+)
-  if (snapshot.version >= 4 && snapshot.store.hotspots) {
-    try {
-      localStorage.setItem('3d-viewer-hotspots', JSON.stringify(snapshot.store.hotspots))
-      console.log(`[ProjectPersistence] Restored ${snapshot.store.hotspots.length} hotspot(s)`)
-    } catch (e) {
-      console.warn('[ProjectPersistence] Failed to restore hotspots:', e)
-    }
+  // Always replace the previous session's hotspots. Legacy projects and v4+
+  // snapshots without this optional field intentionally restore an empty list.
+  try {
+    const restoredHotspots = normalizeRestoredHotspotProjectState(
+      snapshot.version,
+      snapshot.store.hotspots
+    )
+    localStorage.setItem(HOTSPOTS_STORAGE_KEY, JSON.stringify(restoredHotspots))
+    announceHotspotProjectRestore(restoredHotspots)
+    console.log(`[ProjectPersistence] Restored ${restoredHotspots.length} hotspot(s)`)
+  } catch (e) {
+    console.warn('[ProjectPersistence] Failed to restore hotspots:', e)
   }
 
-  const viewer = getSharedViewer()
   if (viewer) {
     // CRITICAL: Store snapshot on viewer so it can be accessed during restoration
     // This is needed for restoring .bin files and textures that are referenced in GLTF files
     (viewer as any).lastLoadedSnapshot = snapshot
-    
-    // CRITICAL: Initialize modelFileUrls map if it doesn't exist
-    // This map stores URLs for referenced (non-embedded) model files
-    if (!(fileRegistry as any).modelFileUrls) {
-      (fileRegistry as any).modelFileUrls = new Map<string, string>()
-    }
     
     // CRITICAL: Restore model files to registry FIRST (before restoring scene objects)
     // This ensures embedded model files are available when restoreSceneObject tries to load them
@@ -3852,6 +3388,13 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
       console.log(`[ProjectPersistence] Restoring ${snapshot.store.modelFiles.length} model file(s) to registry...`)
       
       for (const modelFile of snapshot.store.modelFiles) {
+        const key = scopedFileKey(modelFile)
+        if (modelFile.archivePath) {
+          const file = attachments.get(modelFile.archivePath)
+          if (!file) throw new Error('Missing project attachment: ' + modelFile.fileName)
+          fileRegistry.registerModelFile(key, file, Boolean(modelFile.assetId || modelFile.dependencyOf))
+          continue
+        }
         // If file data is embedded, restore it to registry
         if (modelFile.fileData) {
           try {
@@ -3873,12 +3416,11 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
               continue
             }
             
-            // Validate expected size: base64 encoding increases size by ~33%, so decoded size should be ~75% of base64 string length
-            const expectedMinSize = Math.floor(cleanBase64.length * 0.75)
-            const expectedMaxSize = Math.ceil(cleanBase64.length * 0.76)
-            if (arrayBuffer.byteLength < expectedMinSize || arrayBuffer.byteLength > expectedMaxSize) {
+            // Exact padding-aware check avoids false warnings for payloads ending in '=' / '=='.
+            const expectedDecodedSize = getBase64DecodedByteLength(cleanBase64)
+            if (arrayBuffer.byteLength !== expectedDecodedSize) {
               console.warn(`[ProjectPersistence] ArrayBuffer size validation warning for ${modelFile.fileName}: ` +
-                `decoded size=${arrayBuffer.byteLength}, expected ~${expectedMinSize}-${expectedMaxSize} ` +
+                `decoded size=${arrayBuffer.byteLength}, expected ${expectedDecodedSize} ` +
                 `(base64 length=${cleanBase64.length})`)
               // Continue anyway - might still be valid
             }
@@ -3913,7 +3455,7 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
               })
               if (fileAlt.size === arrayBuffer.byteLength) {
                 console.log(`[ProjectPersistence] ✅ Created File from Uint8Array (size matches)`)
-                fileRegistry.registerModelFile(fileName, fileAlt)
+                fileRegistry.registerModelFile(key, fileAlt, Boolean(modelFile.assetId || modelFile.dependencyOf))
                 console.log(`[ProjectPersistence] ✅ Restored embedded model file: ${fileName} (${(fileAlt.size / 1024 / 1024).toFixed(2)} MB, buffer: ${arrayBuffer.byteLength} bytes)`)
                 continue
               } else {
@@ -3936,7 +3478,7 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
               }
             }
             
-            fileRegistry.registerModelFile(fileName, file)
+            fileRegistry.registerModelFile(key, file, Boolean(modelFile.assetId || modelFile.dependencyOf))
             console.log(`[ProjectPersistence] ✅ Restored embedded model file: ${fileName} (${(file.size / 1024 / 1024).toFixed(2)} MB, buffer: ${arrayBuffer.byteLength} bytes)`)
           } catch (error) {
             console.error(`[ProjectPersistence] Failed to restore embedded model file ${modelFile.fileName}:`, error)
@@ -3951,8 +3493,7 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
               // For blob/data URLs, we can't directly create a File object, but we can try to load from URL
               // Store the URL in userData so restoreSceneObject can use it
               // Note: We don't register a null file, just store the URL
-              const urls = (fileRegistry as any).modelFileUrls as Map<string, string> | undefined
-              if (urls) urls.set(modelFile.fileName, modelFile.fileUrl)
+              fileRegistry.registerModelFileUrl(modelFile.fileName, modelFile.fileUrl)
               console.log(`[ProjectPersistence] ✅ Registered model file URL (blob/data) for ${modelFile.fileName}`)
             } else {
               // External URL - we'll try to load it when restoring the scene object
@@ -3968,13 +3509,11 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
                 } catch (error) {
                   console.warn(`[ProjectPersistence] Failed to fetch or register model file from URL ${modelFile.fileName}:`, error)
                   // Still register the URL even if fetch fails, so restoreSceneObject can try to load it
-                  const urls = (fileRegistry as any).modelFileUrls as Map<string, string> | undefined
-                  if (urls) urls.set(modelFile.fileName, modelFile.fileUrl)
+                  fileRegistry.registerModelFileUrl(modelFile.fileName, modelFile.fileUrl)
                 }
               } else {
                 // Other URL types - just store the URL
-                const urls = (fileRegistry as any).modelFileUrls as Map<string, string> | undefined
-                if (urls) urls.set(modelFile.fileName, modelFile.fileUrl)
+                fileRegistry.registerModelFileUrl(modelFile.fileName, modelFile.fileUrl)
                 console.log(`[ProjectPersistence] ✅ Registered external model file URL for ${modelFile.fileName}`)
               }
             }
@@ -4024,9 +3563,10 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
       if (missingFiles.length > 0) {
         console.log(`[ProjectPersistence] 📋 ${missingFiles.length} file(s) need to be loaded:`, missingFiles.map(f => f.fileName).join(', '))
         try {
-          await promptForMissingFiles(missingFiles, viewer, snapshot)
+          await promptForMissingFiles(missingFiles, viewer)
         } catch (promptError) {
           console.error(`[ProjectPersistence] Failed to prompt for missing files:`, promptError)
+          throw promptError
         }
       }
       
@@ -4066,6 +3606,9 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
           `[ProjectPersistence] Stamped Streets GL registry onto ${stamped} scene object(s)`
         )
       }
+    } else if (snapshot.version >= 3 && Array.isArray(snapshot.sceneObjects)) {
+      commitSceneObjectSwap(viewer.scene, previousProjectRoots, [])
+      console.log('[ProjectPersistence] Restored an empty project scene')
     }
 
     // Final summary
@@ -4073,14 +3616,16 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
     console.log(`[ProjectPersistence] 📊 PROJECT RESTORATION SUMMARY`)
     console.log(`[ProjectPersistence] ========================================`)
     const totalModels = snapshot.sceneObjects?.filter(obj => obj.type === 'imported').length || 0
-    const visibleModels = Array.from(viewer.scene.children).filter(obj => 
-      (obj.userData.isModel || obj.userData.isImportedModel) && obj.visible
-    ).length
+    const loadedModels = Array.from(viewer.scene.children).filter(obj =>
+      obj.userData.isModel || obj.userData.isImportedModel
+    )
+    const visibleModels = loadedModels.filter(obj => obj.visible).length
     console.log(`[ProjectPersistence] Expected models: ${totalModels}`)
+    console.log(`[ProjectPersistence] Loaded models in scene: ${loadedModels.length}`)
     console.log(`[ProjectPersistence] Visible models in scene: ${visibleModels}`)
-    if (totalModels > visibleModels) {
-      console.warn(`[ProjectPersistence] ⚠️ ${totalModels - visibleModels} model(s) failed to load. Check console for details.`)
-    } else if (visibleModels > 0) {
+    if (totalModels > loadedModels.length) {
+      console.warn(`[ProjectPersistence] ⚠️ ${totalModels - loadedModels.length} model(s) failed to load. Check console for details.`)
+    } else if (loadedModels.length > 0) {
       console.log(`[ProjectPersistence] ✅ All models loaded successfully!`)
     }
     console.log(`[ProjectPersistence] ========================================`)
@@ -4093,7 +3638,7 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
       obj.userData.fileName.includes('Pagani')
     )
     
-    if (!hasPagani) {
+    if (import.meta.env.VITE_ENABLE_SHOWCASE_AUTOLOAD === 'true' && !hasPagani) {
       // Check if Pagani was supposed to be in the snapshot
       const paganiInSnapshot = snapshot.sceneObjects?.some(obj => 
         obj.type === 'imported' && 
@@ -4150,16 +3695,8 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
               // Add to scene
               restoreViewer.scene.add(loadedModel.scene)
               
-              // Register file in FileRegistry if possible
-              try {
-                const response = await fetch(autoLoadPath)
-                if (response.ok) {
-                  const blob = await response.blob()
-                  const file = new File([blob], 'Pagani Utopia 2023.gltf', { type: blob.type || 'model/gltf+json' })
-                  fileRegistry.registerModelFile('Pagani Utopia 2023.gltf', file)
-                }
-              } catch (regError) {
-                console.warn(`[ProjectPersistence] Could not register Pagani file in registry:`, regError)
+              if (loadedModel.sourceFile) {
+                fileRegistry.registerModelFile('Pagani Utopia 2023.gltf', loadedModel.sourceFile)
               }
               
               console.log(`[ProjectPersistence] ✅ Auto-loaded Pagani model after project restoration`)
@@ -4171,6 +3708,52 @@ export async function applyProjectSnapshot(snapshot: SavedProject): Promise<void
       }
     }
   }
+
+  if (viewer) {
+    disposeDetachedSceneRoots(viewer.scene, previousProjectRoots)
+  }
+  } catch (error) {
+    // DATA-2: roll back settings/registry/storage as well as the scene when restoration
+    // aborts. This prevents a syntactically valid but unloadable project from leaving a
+    // hybrid of the old scene and the failed project's settings.
+    const failedHdrUrl = useAppStore.getState().hdrUrl
+    if (
+      typeof failedHdrUrl === 'string' &&
+      failedHdrUrl !== previousStoreState.hdrUrl &&
+      failedHdrUrl.startsWith('blob:')
+    ) {
+      try {
+        URL.revokeObjectURL(failedHdrUrl)
+      } catch {
+        // Best-effort cleanup only; rollback must preserve the original load error.
+      }
+    }
+
+    useAppStore.setState(previousStoreState)
+    fileRegistry.restoreState(previousFileRegistryState)
+    restoreStorageValue(MENU_STORAGE_KEY, previousMenuStorage)
+    restoreStorageValue(HOTSPOTS_STORAGE_KEY, previousHotspotStorage)
+
+    if (viewer) {
+      const failedProjectRoots = collectProjectOwnedSceneRoots(viewer.scene)
+      commitSceneObjectSwap(viewer.scene, failedProjectRoots, previousProjectRoots)
+      disposeDetachedSceneRoots(viewer.scene, failedProjectRoots)
+      if (previousCameraState && typeof viewer.setCameraState === 'function') {
+        viewer.setCameraState(
+          previousCameraState.position.clone(),
+          previousCameraState.target.clone(),
+          false
+        )
+      }
+      if (hadPreviousSnapshot) {
+        const mutableViewer = viewer as any
+        mutableViewer.lastLoadedSnapshot = previousLoadedSnapshot
+      } else {
+        delete (viewer as any).lastLoadedSnapshot
+      }
+    }
+
+    throw error
   } finally {
     isProjectLoading = false
   }
@@ -4287,7 +3870,7 @@ export function validateProjectSnapshot(snapshot: SavedProject): {
   const warnings: string[] = []
   
   // Validate version
-  if (!snapshot.version || (snapshot.version < 1 || snapshot.version > 6)) {
+  if (!snapshot.version || (snapshot.version < 1 || snapshot.version > 7)) {
     errors.push(`Invalid version: ${snapshot.version}`)
   }
   
@@ -4320,7 +3903,7 @@ export function validateProjectSnapshot(snapshot: SavedProject): {
           errors.push(`Model file ${file.fileName} has invalid base64 data`)
         } else {
           // DATA-5: bound total embedded payload size on load (mirrors save-time 100MB cap).
-          totalEmbeddedDecodedBytes += Math.floor(cleanBase64.length * 0.75)
+          totalEmbeddedDecodedBytes += getBase64DecodedByteLength(cleanBase64)
         }
       }
       
@@ -4331,7 +3914,7 @@ export function validateProjectSnapshot(snapshot: SavedProject): {
         }
       }
       
-      if (!file.fileData && !file.fileUrl) {
+      if (!file.fileData && !file.fileUrl && !file.archivePath) {
         warnings.push(`Model file ${file.fileName} has no embedded data or URL`)
       }
     })
@@ -4373,6 +3956,32 @@ export async function loadProjectFromFile(file: File): Promise<void> {
   console.log(`[ProjectPersistence] Loading project file: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`)
   
   // DATA-5: hard-reject oversized project JSON before allocating the full string/parse tree.
+  const attachments = new Map<string, File>()
+  // The picker can hand browsers a generated filename without an extension.
+  const knownJson = /\.json$/i.test(file.name) || file.type === 'application/json'
+  const header = knownJson ? null : new Uint8Array(await readProjectFile(() => file.slice(0, 4).arrayBuffer()))
+  if (header?.[0] === 0x50 && header[1] === 0x4b) {
+    if (file.size > ZIP_ARCHIVE_BOUNDS.maxCompressedBytes) throw new Error('Project ZIP exceeds the 512 MiB limit.')
+    const zip = await JSZip.loadAsync(await readProjectFile(() => file.arrayBuffer()))
+    assertZipArchiveBounds(zip, file.size)
+    const manifest = zip.file('project/project.json')
+    if (!manifest) throw new Error('Select a project ZIP containing project/project.json.')
+    file = new File([await manifest.async('arraybuffer')], 'project.json', { type: 'application/json' })
+    // Allocate only files referenced by the validated manifest below.
+    const parsed = await parseJsonBounded<SavedProject>(await file.text())
+    const validation = validateProjectSnapshot(parsed)
+    if (!validation.valid) throw new Error('Invalid project snapshot: ' + validation.errors.join('; '))
+    for (const entry of parsed.store.modelFiles ?? []) {
+      if (!entry.archivePath || attachments.has(entry.archivePath)) continue
+      if (!/^assets\/\d+$/.test(entry.archivePath)) throw new Error('Invalid project asset path.')
+      const resource = zip.file('project/' + entry.archivePath)
+      if (!resource) throw new Error('Missing project attachment: ' + entry.fileName)
+      attachments.set(entry.archivePath, new File([await resource.async('arraybuffer')], entry.fileName.split('/').pop()!))
+    }
+    await applyProjectSnapshot(parsed, attachments)
+    markProjectSaved()
+    return
+  }
   if (file.size > PROJECT_JSON_BOUNDS.maxJsonBytes) {
     throw new Error(
       `Project file is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB; max ${Math.floor(PROJECT_JSON_BOUNDS.maxJsonBytes / (1024 * 1024))} MB)`
@@ -4385,7 +3994,7 @@ export async function loadProjectFromFile(file: File): Promise<void> {
   }
   
   try {
-  const text = await file.text()
+  const text = await readProjectFile(() => file.text())
     console.log(`[ProjectPersistence] File read successfully, parsing JSON...`)
     
   let parsed: SavedProject
@@ -4420,6 +4029,7 @@ export async function loadProjectFromFile(file: File): Promise<void> {
 
     console.log(`[ProjectPersistence] Applying project snapshot...`)
   await applyProjectSnapshot(parsed)
+    markProjectSaved()
     console.log(`[ProjectPersistence] ✅ Project loaded successfully!`)
   } catch (error) {
     console.error(`[ProjectPersistence] ❌ Failed to load project:`, error)
@@ -4429,4 +4039,3 @@ export async function loadProjectFromFile(file: File): Promise<void> {
     isProjectLoading = false // Always clear flag when done
   }
 }
-

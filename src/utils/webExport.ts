@@ -18,14 +18,24 @@ import { useAppStore, CameraView } from '../store/useAppStore'
 import { getSharedViewer } from '../viewer/useViewer'
 import { captureViewerScreenshot } from '../viewer/utils/screenshotCapture'
 import { getCameraBoundsClampSource } from '../viewer/utils/cameraBounds'
-import { ExportWorkerPool } from './webExportWorker'
 import { generateHotspotMarkerRuntimeJs } from './hotspotMarkerRuntime'
 import { generateWebExportWeatherRuntimeJs, webExportIsSunLightConfig } from './webExportWeatherRuntime'
+import {
+  generateWebExportVisibilityRuntimeJs,
+  stageWebExportVisibilityMetadata
+} from './webExportVisibility'
+import {
+  getWebExportRuntimeConfig,
+  WEB_EXPORT_RUNTIME_VERSIONS,
+  type WebExportRuntimeMode
+} from './webExportRuntimeConfig'
 import {
   encodeJsonForScriptTag,
   escapeHtmlAttr,
   escapeHtmlText
 } from './hotspotContentSafety'
+import { collectModelAttributions, formatModelAttributionNotice } from './modelAttribution'
+import { resolveWebExportHdrState } from './webExportOptions'
 
 export interface WebExportOptions {
   includeModel: boolean
@@ -50,11 +60,13 @@ export interface WebExportResult {
   html: string
   modelFile?: Blob
   hdrFile?: Blob
+  attributionFile?: Blob
   configFile: Blob
   thumbnails?: Map<string, Blob> // Thumbnail files as blobs
   assets: {
     model?: string // filename
     hdr?: string // filename
+    attribution?: string // filename
     config: string // filename
     thumbnails?: Map<string, string> // thumbnail filenames
   }
@@ -67,8 +79,8 @@ export interface WebExportResult {
 export async function generateViewThumbnail(
   viewer: any,
   view: CameraView,
-  width: number = 256,
-  height: number = 144,
+  _width: number = 256,
+  _height: number = 144,
   isFirst: boolean = false
 ): Promise<string> {
   if (!viewer || !viewer.renderer || !viewer.camera || !viewer.scene) {
@@ -81,6 +93,38 @@ export async function generateViewThumbnail(
     const oldClearColor = new THREE.Color()
     viewer.renderer.getClearColor(oldClearColor)
     const oldClearAlpha = viewer.renderer.getClearAlpha()
+
+    const captureThumbnail = () => {
+      // One more render to ensure everything is ready
+      viewer.controls.update()
+      viewer.renderer.render(viewer.scene, viewer.camera)
+
+      const canvas = viewer.renderer.domElement
+      console.log('[WebExport] Thumbnail canvas:', canvas.width, 'x', canvas.height)
+
+      // Ensure canvas has content
+      if (canvas.width > 0 && canvas.height > 0) {
+        const dataURL = viewer.captureScreenshot
+          ? viewer.captureScreenshot()
+          : captureViewerScreenshot(viewer)
+        console.log('[WebExport] Thumbnail data URL length:', dataURL.length, 'starts with:', dataURL.substring(0, 50))
+
+        // Restore camera and clear color
+        viewer.setCameraState(oldState.position, oldState.target, false)
+        viewer.renderer.setClearColor(oldClearColor, oldClearAlpha)
+        viewer.controls.update()
+        viewer.renderer.render(viewer.scene, viewer.camera)
+
+        resolve(dataURL)
+      } else {
+        // Restore camera and clear color if capture failed
+        viewer.setCameraState(oldState.position, oldState.target, false)
+        viewer.renderer.setClearColor(oldClearColor, oldClearAlpha)
+        viewer.controls.update()
+        viewer.renderer.render(viewer.scene, viewer.camera)
+        resolve('')
+      }
+    }
 
     // KEEP the scene background (including HDR environment) for thumbnails
     // The web export shows HDR, so thumbnails should match that
@@ -136,38 +180,6 @@ export async function generateViewThumbnail(
                 } else {
                   captureThumbnail()
                 }
-                
-                function captureThumbnail() {
-                // One more render to ensure everything is ready
-                  viewer.controls.update()
-                viewer.renderer.render(viewer.scene, viewer.camera)
-                
-              const canvas = viewer.renderer.domElement
-                console.log('[WebExport] Thumbnail canvas:', canvas.width, 'x', canvas.height)
-                
-                // Ensure canvas has content
-              if (canvas.width > 0 && canvas.height > 0) {
-                  const dataURL = viewer.captureScreenshot
-                    ? viewer.captureScreenshot()
-                    : captureViewerScreenshot(viewer)
-                  console.log('[WebExport] Thumbnail data URL length:', dataURL.length, 'starts with:', dataURL.substring(0, 50))
-                
-                  // Restore camera and clear color
-                viewer.setCameraState(oldState.position, oldState.target, false)
-                  viewer.renderer.setClearColor(oldClearColor, oldClearAlpha)
-                viewer.controls.update()
-                viewer.renderer.render(viewer.scene, viewer.camera)
-                
-                resolve(dataURL)
-              } else {
-                  // Restore camera and clear color if capture failed
-                  viewer.setCameraState(oldState.position, oldState.target, false)
-                  viewer.renderer.setClearColor(oldClearColor, oldClearAlpha)
-                  viewer.controls.update()
-                  viewer.renderer.render(viewer.scene, viewer.camera)
-                resolve('')
-                  }
-              }
             } catch (error) {
               console.warn('Failed to capture thumbnail:', error)
                 // Restore camera and clear color on error
@@ -202,6 +214,13 @@ export async function exportModelToGLB(
   options: { binary: boolean; includeAnimations: boolean } = { binary: true, includeAnimations: true }
 ): Promise<Blob> {
   return new Promise((resolve, reject) => {
+    let restoreVisibilityMetadata = () => {}
+    let restoreRuntimeUserData = () => {}
+    const restoreExportState = () => {
+      restoreVisibilityMetadata()
+      restoreRuntimeUserData()
+    }
+
     try {
       // Create a clean scene copy for export (exclude helpers, lights, cameras, etc.)
       const exportScene = new THREE.Scene()
@@ -217,18 +236,43 @@ export async function exportModelToGLB(
       const userModels: THREE.Object3D[] = []
       const modelNames: string[] = []
       
-      // First, identify all user-imported models (objects with isModel or isImportedModel flags)
+      // Identify authored roots without pulling renderer helpers or environment
+      // systems into model.glb. Pivot wrappers are retained because their local
+      // transform is part of the authored model placement.
       scene.children.forEach((child) => {
-        // Check if this is a user-imported model (not auto-loaded, not a helper)
-        const isUserModel = (
-          (child.userData.isModel === true || child.userData.isImportedModel === true) &&
-          child.userData.isAutoLoaded !== true &&
-          child.userData.isHelper !== true &&
-          child.userData.isGroundedSkybox !== true &&
-          child.userData.isShadowPlane !== true &&
-          !(child instanceof THREE.Light) &&
-          !(child instanceof THREE.Camera) &&
-          !child.type.includes('Helper')
+        const data = child.userData || {}
+        const excluded = (
+          data.isAutoLoaded === true ||
+          data.isHelper === true ||
+          data.isNativeObjectsGroup === true ||
+          data.isStartingObjectsGroup === true ||
+          data.isGroundedSkybox === true ||
+          data.isShadowPlane === true ||
+          data.isDynamicSky === true ||
+          data.isSun === true ||
+          data.isMoon === true ||
+          data.isParticleSystem === true ||
+          data.skipExport === true ||
+          data.isTransformControls === true
+        )
+        const isRendererType = (
+          child instanceof THREE.Light ||
+          child instanceof THREE.Camera ||
+          child.type.includes('Helper') ||
+          child.type === 'TransformControls'
+        )
+        const pivotModel = data.isPivotWrapper === true && (
+          data.originalModel?.userData?.isModel === true ||
+          data.originalModel?.userData?.isImportedModel === true ||
+          child.children.some((candidate) =>
+            candidate.userData?.isModel === true ||
+            candidate.userData?.isImportedModel === true
+          )
+        )
+        const isUserModel = !excluded && !isRendererType && (
+          data.isModel === true ||
+          data.isImportedModel === true ||
+          pivotModel
         )
         
         if (isUserModel) {
@@ -239,49 +283,52 @@ export async function exportModelToGLB(
       })
       
       console.log(`[WebExport] Total user-imported models found: ${userModels.length}`, modelNames)
-      
-      // Temporarily hide problematic objects, then restore after export
-      const hiddenObjects: THREE.Object3D[] = []
-      
-      // Hide helpers, lights, cameras, and controls before export
-      // BUT keep shadow planes visible - they need to be exported
-      // CRITICAL: Do NOT hide user-imported models - they must be included
-      scene.traverse((child) => {
-        // Don't hide shadow planes - they need to be in the export
-        if (child.userData.isShadowPlane || (child.name || '').toLowerCase().includes('shadow')) {
-          return // Skip shadow planes - keep them visible
-        }
-        
-        // CRITICAL: Do NOT hide user-imported models
-        if (child.userData.isModel === true || child.userData.isImportedModel === true) {
-          return // Keep all user models visible
-        }
-        
-        if (
-          child instanceof THREE.Light ||
-          child instanceof THREE.Camera ||
-          child.type === 'GridHelper' ||
-          child.type === 'AxesHelper' ||
-          child.type === 'TransformControls' ||
-          child.type === 'ArrowHelper' ||
-          child.type === 'BoxHelper' ||
-          child.type === 'PlaneHelper' ||
-          child.type === 'PolarGridHelper' ||
-          child.userData.isHelper === true ||
-          child.userData.skipExport === true ||
-          child.userData.isGroundedSkybox === true ||
-          child.userData.isDynamicSky === true ||
-          child.userData.isSun === true ||
-          child.userData.isMoon === true ||
-          child.userData.isParticleSystem === true ||
-          (child.name || '').toLowerCase().replace(/\s+/g, '_').includes('dynamic_sky')
-        ) {
-          if (child.visible) {
-            child.visible = false
-            hiddenObjects.push(child)
-          }
-        }
+
+      restoreVisibilityMetadata = stageWebExportVisibilityMetadata(userModels)
+
+      const runtimeUserData: Array<{
+        data: Record<string, unknown>
+        originalModel: unknown
+      }> = []
+      userModels.forEach((root) => {
+        root.traverse((object) => {
+          if (!Object.prototype.hasOwnProperty.call(object.userData, 'originalModel')) return
+          runtimeUserData.push({
+            data: object.userData,
+            originalModel: object.userData.originalModel
+          })
+          delete object.userData.originalModel
+        })
       })
+      restoreRuntimeUserData = () => {
+        runtimeUserData.forEach(({ data, originalModel }) => {
+          data.originalModel = originalModel
+        })
+        runtimeUserData.length = 0
+      }
+
+      // Keep the live scene untouched while giving GLTFExporter a scene that
+      // contains authored roots only. Directly pushing avoids cloning skinned
+      // content or reparenting objects out of the editor scene.
+      exportScene.children.push(...userModels)
+
+      if (options.includeAnimations) {
+        const collectedAnimations = new Set(animations)
+        userModels.forEach((root) => {
+          root.traverse((object) => {
+            const objectAnimations = (object as THREE.Object3D & {
+              animations?: THREE.AnimationClip[]
+            }).animations
+            if (!Array.isArray(objectAnimations)) return
+            objectAnimations.forEach((clip) => {
+              if (clip?.tracks && Array.isArray(clip.tracks)) {
+                collectedAnimations.add(clip)
+              }
+            })
+          })
+        })
+        animations.splice(0, animations.length, ...collectedAnimations)
+      }
       
       // Ensure all materials have their textures and properties updated before export
       // This ensures texture merges and material changes are included
@@ -289,7 +336,7 @@ export async function exportModelToGLB(
       let textureCount = 0
       const exportedTextures = new Set<THREE.Texture>()
       
-      scene.traverse((obj) => {
+      exportScene.traverse((obj) => {
         if (obj instanceof THREE.Mesh && obj.material) {
           const materials = Array.isArray(obj.material) ? obj.material : [obj.material]
           materials.forEach((mat) => {
@@ -322,7 +369,7 @@ export async function exportModelToGLB(
       // Count all meshes in scene before export to verify what's being exported
       let totalMeshes = 0
       let totalGroups = 0
-      scene.traverse((obj) => {
+      exportScene.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           totalMeshes++
         } else if (obj instanceof THREE.Group) {
@@ -331,7 +378,7 @@ export async function exportModelToGLB(
       })
       
       console.log(`[WebExport] Scene contents before export:`)
-      console.log(`   - Scene children: ${scene.children.length}`)
+      console.log(`   - Scene children: ${exportScene.children.length}`)
       console.log(`   - Total meshes: ${totalMeshes}`)
       console.log(`   - Total groups: ${totalGroups}`)
       console.log(`   - User models: ${userModels.length}`)
@@ -342,12 +389,9 @@ export async function exportModelToGLB(
       const exporter = new GLTFExporter()
       
       exporter.parse(
-        scene, // Use original scene but with problematic objects hidden
+        exportScene,
         (result) => {
-          // Restore visibility of hidden objects
-          hiddenObjects.forEach(obj => {
-            obj.visible = true
-          })
+          restoreExportState()
           
           console.log(`[WebExport] ✅ Model exported successfully`)
       console.log(`[WebExport] 📦 Export includes:`)
@@ -371,17 +415,14 @@ export async function exportModelToGLB(
           }
         },
         (error) => {
-          // Restore visibility even on error
-          hiddenObjects.forEach(obj => {
-            obj.visible = true
-          })
+          restoreExportState()
           console.error('[WebExport] GLTFExporter error:', error)
           reject(error)
         },
         {
           binary: options.binary,
           includeCustomExtensions: true,
-          animations: options.includeAnimations ? (animations.length > 0 ? undefined : []) : [],
+          animations: options.includeAnimations ? animations : [],
           // Ensure all textures are embedded
           embedImages: true,
           // Include all material properties
@@ -389,6 +430,7 @@ export async function exportModelToGLB(
         }
       )
     } catch (error) {
+      restoreExportState()
       console.error('Export model error:', error)
       reject(error)
     }
@@ -396,40 +438,30 @@ export async function exportModelToGLB(
 }
 
 /**
- * Export HDR environment map
+ * Confirm that a blob contains a Radiance RGBE/HDR stream before packaging it
+ * as environment.hdr. File extensions and MIME types are not sufficient here:
+ * browsers commonly report HDR uploads as application/octet-stream.
+ */
+export async function isRadianceHDRBlob(blob: Blob): Promise<boolean> {
+  if (blob.size < 10) return false
+
+  try {
+    const signature = await blob.slice(0, 16).text()
+    return signature.startsWith('#?RADIANCE') || signature.startsWith('#?RGBE')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Scene environment textures are GPU-decoded data and cannot be losslessly
+ * reconstructed as Radiance HDR without a real encoder. Omit the asset instead
+ * of writing PNG bytes with a misleading .hdr extension.
  */
 export async function exportHDR(
-  scene: THREE.Scene
+  _scene: THREE.Scene
 ): Promise<Blob | null> {
-  const envMap = scene.environment
-  if (!envMap || !(envMap instanceof THREE.Texture)) {
-    return null
-  }
-
-  // Convert texture to HDR format
-  // Note: This is a simplified version - full HDR export would require EXRLoader
-  const canvas = document.createElement('canvas')
-  const image = envMap.image as HTMLImageElement | HTMLCanvasElement | ImageBitmap | { width?: number; height?: number } | null
-  canvas.width = (image && 'width' in image && typeof image.width === 'number') ? image.width : 1024
-  canvas.height = (image && 'height' in image && typeof image.height === 'number') ? image.height : 512
-  
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return null
-
-  if (image && (image instanceof HTMLImageElement || image instanceof HTMLCanvasElement || image instanceof ImageBitmap)) {
-    ctx.drawImage(image, 0, 0)
-  } else {
-    return null
-  }
-  
-  // Convert to blob (as PNG - full HDR would need EXR format)
-  // TODO: Use proper HDR/EXR encoding library to preserve HDR data
-  // Options: exr-writer, three/examples/jsm/exporters/EXRExporter, or similar
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => {
-      resolve(blob || null)
-    }, 'image/png')
-  })
+  return null
 }
 
 /**
@@ -439,7 +471,8 @@ export function createStandaloneViewerHTML(
   options: WebExportOptions,
   cameraViews: CameraView[],
   thumbnails: Map<string, string>,
-  config?: any // Full config object with all settings
+  config?: any, // Full config object with all settings
+  runtimeMode: WebExportRuntimeMode = 'cdn'
 ): string {
   // Ensure cameraViews is always an array
   const safeCameraViews = Array.isArray(cameraViews) ? cameraViews : []
@@ -482,6 +515,16 @@ export function createStandaloneViewerHTML(
     configPayload = presentationConfig
   }
   const configString = encodeJsonForScriptTag(configPayload)
+  const runtimeConfig = getWebExportRuntimeConfig(runtimeMode)
+  const importMapString = encodeJsonForScriptTag({ imports: runtimeConfig.importMap })
+  const meshoptSimplifierUrl = JSON.stringify(runtimeConfig.meshoptSimplifierUrl)
+  const scriptSources = [
+    "'unsafe-inline'",
+    // Meshoptimizer compiles embedded WASM. This narrower CSP token does not
+    // permit JavaScript eval/new Function as the former unsafe-eval did.
+    "'wasm-unsafe-eval'",
+    ...runtimeConfig.scriptSources
+  ].join(' ')
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -489,10 +532,11 @@ export function createStandaloneViewerHTML(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://unpkg.com blob:; style-src 'unsafe-inline'; img-src data: blob: https: http:; media-src data: blob: https: http:; connect-src data: blob: https: http:; font-src data: https:; frame-src https: http:; worker-src blob:; child-src blob:; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptSources}; style-src 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' data: blob: https: http:; font-src 'self' data: https:; frame-src https: http:; object-src 'none'; base-uri 'none'">
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
+  <link rel="icon" href="data:,">
   <title>3D Presentation</title>
   <style>
     * {
@@ -1334,7 +1378,7 @@ export function createStandaloneViewerHTML(
           const thumbnailUrl = escapeHtmlAttr(thumbnails.get(view.id) || '')
           return `
           <div class="camera-view-item" data-view-id="${viewIdAttr}" data-index="${index}">
-            <img src="${thumbnailUrl}" alt="${viewNameAttr}" class="camera-view-thumbnail" onerror="this.style.display='none'">
+            <img src="${thumbnailUrl}" alt="${viewNameAttr}" class="camera-view-thumbnail">
             <div class="camera-view-number">${index + 1}</div>
             <div class="camera-view-name">${viewName}</div>
           </div>
@@ -1593,21 +1637,20 @@ export function createStandaloneViewerHTML(
   </div>
 
   <script type="importmap">
-    {
-      "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.162.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.162.0/examples/jsm/",
-        "meshoptimizer": "https://cdn.jsdelivr.net/npm/meshoptimizer@0.19.0/dist/meshopt_decoder.module.js"
-      }
-    }
+    ${importMapString}
   </script>
 
+  <script>
+    if (location.protocol === 'file:') {
+      document.querySelector('.loading-text').textContent =
+        'This viewer needs HTTP. Serve the extracted folder with a local web server or use Web Export Preview.'
+    }
+  </script>
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
-    import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
     import { GroundedSkybox } from 'three/addons/objects/GroundedSkybox.js';
     import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
     
@@ -1615,8 +1658,8 @@ export function createStandaloneViewerHTML(
     let MeshoptSimplifier = null;
     (async () => {
       try {
-        // Try to load from CDN - meshoptimizer package structure
-        const meshoptModule = await import('https://cdn.jsdelivr.net/npm/meshoptimizer@0.19.0/+esm');
+        // Load the exact configured Meshoptimizer module (bundled for ZIP exports).
+        const meshoptModule = await import(${meshoptSimplifierUrl});
         MeshoptSimplifier = meshoptModule.MeshoptSimplifier || meshoptModule;
         if (MeshoptSimplifier && MeshoptSimplifier.simplify) {
           console.log('[WebExport] MeshoptSimplifier loaded successfully');
@@ -1631,6 +1674,13 @@ export function createStandaloneViewerHTML(
     
     // Configuration - includes all exported settings
     const CONFIG = ${configString};
+
+    // Avoid inline event-handler attributes so CSP can keep script attributes off.
+    document.querySelectorAll('.camera-view-thumbnail').forEach((thumbnail) => {
+      thumbnail.addEventListener('error', () => {
+        thumbnail.style.display = 'none';
+      }, { once: true });
+    });
 
     ${getCameraBoundsClampSource()}
     
@@ -1821,7 +1871,7 @@ export function createStandaloneViewerHTML(
       
       // Ensure scene is visible before starting transition
       scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh || obj instanceof THREE.Group) {
+        if ((obj instanceof THREE.Mesh || obj instanceof THREE.Group) && canForceWebExportObjectVisible(obj)) {
           obj.visible = true;
         }
       });
@@ -1864,7 +1914,7 @@ export function createStandaloneViewerHTML(
         // CRITICAL: Ensure scene is visible and all objects are rendered
         scene.traverse((obj) => {
           if (obj instanceof THREE.Mesh || obj instanceof THREE.Group) {
-            if (!obj.visible) {
+            if (!obj.visible && canForceWebExportObjectVisible(obj)) {
               obj.visible = true;
             }
           }
@@ -2638,7 +2688,7 @@ export function createStandaloneViewerHTML(
           // CRITICAL: Ensure ALL objects are visible before transition
           scene.traverse((obj) => {
             if (obj instanceof THREE.Mesh || obj instanceof THREE.Group || obj instanceof THREE.Light) {
-              if (!obj.visible) {
+              if (!obj.visible && canForceWebExportObjectVisible(obj)) {
                 obj.visible = true;
               }
             }
@@ -2754,6 +2804,7 @@ export function createStandaloneViewerHTML(
     
     ${generateHotspotMarkerRuntimeJs()}
     ${generateWebExportWeatherRuntimeJs()}
+    ${generateWebExportVisibilityRuntimeJs()}
 
     // Helper function to wrap text (matches main viewer)
     function wrapText(ctx, text, maxWidth) {
@@ -3763,7 +3814,7 @@ export function createStandaloneViewerHTML(
             
             // Gradient background
             if (labelBgColor.includes('rgba')) {
-              const rgbaMatch = labelBgColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+),?\s*([\d.]+)?\)/);
+              const rgbaMatch = labelBgColor.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+),?\\s*([\\d.]+)?\\)/);
               if (rgbaMatch) {
                 const red = parseInt(rgbaMatch[1]);
                 const g = parseInt(rgbaMatch[2]);
@@ -4008,17 +4059,53 @@ export function createStandaloneViewerHTML(
         };
       });
     }
+
+    async function fetchModelArrayBuffer(url) {
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error('Model request failed with HTTP ' + response.status);
+      }
+
+      const total = Number(response.headers.get('content-length')) || 0;
+      if (!response.body || typeof response.body.getReader !== 'function') {
+        const data = await response.arrayBuffer();
+        modelProgress = 90;
+        updateLoadingProgress();
+        return data;
+      }
+
+      const reader = response.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      while (true) {
+        const result = await reader.read();
+        if (result.done) break;
+        chunks.push(result.value);
+        loaded += result.value.byteLength;
+        modelProgress = total > 0
+          ? Math.min(90, (loaded / total) * 90)
+          : Math.min(85, (loaded / 1000000) * 10);
+        updateLoadingProgress();
+      }
+
+      const data = new Uint8Array(loaded);
+      let offset = 0;
+      chunks.forEach((chunk) => {
+        data.set(chunk, offset);
+        offset += chunk.byteLength;
+      });
+      modelProgress = 90;
+      updateLoadingProgress();
+      return data.buffer;
+    }
     
     async function loadModel() {
       // Initialize cache
       await initCache();
       
       const loader = new GLTFLoader();
-      
-      // Setup DRACO loader for compressed models
-      const dracoLoader = new DRACOLoader();
-      dracoLoader.setDecoderPath('https://www.gstatic.com/draco/v1/decoders/');
-      loader.setDRACOLoader(dracoLoader);
+      // exportModelToGLB writes decoded geometry, so this artifact never requires
+      // a remote Draco decoder at playback time.
       
       const modelUrl = resolveExportAssetUrl((CONFIG.assets && CONFIG.assets.model) || './model.glb');
       
@@ -4033,14 +4120,10 @@ export function createStandaloneViewerHTML(
         const cachedData = await getCachedModel(modelUrl);
         
         if (cachedData) {
-          // Load from cache - create blob URL for loader
           try {
             modelProgress = 30;
             updateLoadingProgress();
-            const blob = new Blob([cachedData], { type: 'model/gltf-binary' });
-            const blobUrl = URL.createObjectURL(blob);
-            gltf = await loader.loadAsync(blobUrl);
-            URL.revokeObjectURL(blobUrl);
+            gltf = await loader.parseAsync(cachedData, '');
             modelProgress = 100;
             updateLoadingProgress();
             console.log('[WebExport] Model loaded from cache');
@@ -4052,39 +4135,21 @@ export function createStandaloneViewerHTML(
         
         // If cache miss or parse failed, load from URL
         if (!gltf) {
-          // Use load() with progress callback instead of loadAsync()
-          gltf = await new Promise((resolve, reject) => {
-            loader.load(
-              modelUrl,
-              (gltf) => {
-                modelProgress = 100;
-                updateLoadingProgress();
-                resolve(gltf);
-              },
-              (progress) => {
-                if (progress.total > 0) {
-                  modelProgress = (progress.loaded / progress.total) * 100;
-                  updateLoadingProgress();
-                } else {
-                  // If total is unknown, estimate based on loaded bytes
-                  modelProgress = Math.min(90, (progress.loaded / 1000000) * 10); // Rough estimate
-                  updateLoadingProgress();
-                }
-              },
-              (error) => {
-                reject(error);
-              }
-            );
-          });
-          
-          // Cache the model file for future loads
+          // Fetch once so the same bytes can be parsed and cached without a
+          // second model transfer.
+          const arrayBuffer = await fetchModelArrayBuffer(modelUrl);
+          let resourcePath = '';
           try {
-            const response = await fetch(modelUrl);
-            const arrayBuffer = await response.arrayBuffer();
-            await cacheModel(modelUrl, arrayBuffer);
-          } catch (e) {
-            console.warn('[WebExport] Failed to cache model:', e);
+            resourcePath = /^(blob:|data:)/i.test(modelUrl)
+              ? ''
+              : new URL('.', modelUrl).href;
+          } catch {
+            resourcePath = '';
           }
+          gltf = await loader.parseAsync(arrayBuffer, resourcePath);
+          modelProgress = 100;
+          updateLoadingProgress();
+          await cacheModel(modelUrl, arrayBuffer);
         }
         const loadTime = performance.now() - loadStartTime;
         const animCount = gltf.animations && gltf.animations.length ? gltf.animations.length : 0;
@@ -4146,7 +4211,7 @@ export function createStandaloneViewerHTML(
             // 3. For first root object, use scene name if it's not generic "Scene" and looks meaningful
             else if (nodeIndex === 0 && gltf.scene.name && gltf.scene.name !== 'Scene' && gltf.scene.name.length > 0) {
                 // Only use scene name if it doesn't look like a generic name
-                if (!gltf.scene.name.match(/^(Scene|Root|Object3D|Group)(-\d+)?$/i)) {
+                if (!gltf.scene.name.match(/^(Scene|Root|Object3D|Group)(-\\d+)?$/i)) {
                 obj.userData.fileName = gltf.scene.name;
               }
             }
@@ -4666,7 +4731,7 @@ export function createStandaloneViewerHTML(
         gltf.scene.traverse(function(child) {
           // Ensure all imported models are visible
             if (child && child.userData && (child.userData.isModel === true || child.userData.isImportedModel === true)) {
-            child.visible = true;
+              child.visible = child.userData[WEB_EXPORT_USER_HIDDEN_FLAG] !== true;
           }
         });
         } catch (e) {
@@ -5526,7 +5591,7 @@ export function createStandaloneViewerHTML(
                   console.warn('[WebExport] Cannot toggle visibility: object is not valid', node.name);
                   return;
                 }
-                node.object.visible = !node.object.visible;
+                setWebExportObjectVisibility(node.object, !node.object.visible);
                 visBtn.textContent = node.object.visible ? '👁️' : '🚫';
                 visBtn.title = node.object.visible ? 'Hide' : 'Show';
                 renderer.render(scene, camera);
@@ -7152,8 +7217,12 @@ export function createStandaloneViewerHTML(
           }
         }
 
-        // Re-apply shadow tuning now that lights exist (standalone sun keeps fitted frustum)
-        applyShadowTuning();
+        // Presentation exports define the optional shadow-control helper above.
+        // Standard exports do not, so never let this post-load enhancement abort
+        // an otherwise valid standalone viewer.
+        if (typeof applyShadowTuning === 'function') {
+          applyShadowTuning();
+        }
 
         if (standaloneWeatherNoCsm && renderLoopCarRoot && typeof webExportFitSunShadowCameraToSubject === 'function') {
           webExportFitSunShadowCameraToSubject(scene, renderLoopCarRoot);
@@ -7221,6 +7290,41 @@ export function createStandaloneViewerHTML(
         let isRendering = true;
         let sceneReady = false;
         let frameCount = 0; // DEBUG: Track frame count for periodic logging
+        let animationRequest = null;
+        let runtimeInvalidated = true;
+        const weatherNeedsContinuousFrames = !!(
+          CONFIG.weather &&
+          ((CONFIG.weather.rainIntensity || 0) > 0 ||
+            (CONFIG.weather.snowIntensity || 0) > 0 ||
+            (CONFIG.weather.cloudDensity || 0) > 0)
+        );
+        const runtimeStats = window.__webExportRuntimeStats = {
+          animationFrames: 0,
+          fullSceneFrames: 0,
+          idleSkippedFrames: 0
+        };
+
+        function requestRuntimeFrame() {
+          if (!isRendering || animationRequest !== null || document.hidden) return;
+          animationRequest = requestAnimationFrame(animate);
+        }
+
+        function wakeRuntime() {
+          runtimeInvalidated = true;
+          requestRuntimeFrame();
+        }
+
+        controls.addEventListener('change', wakeRuntime);
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) {
+            if (animationRequest !== null) {
+              cancelAnimationFrame(animationRequest);
+              animationRequest = null;
+            }
+            return;
+          }
+          wakeRuntime();
+        });
         
         // NOTE: renderLoopCarRoot is declared at top level (before loadModel) so it's accessible from both
         // loadModel() and the render loop
@@ -7228,6 +7332,7 @@ export function createStandaloneViewerHTML(
         // Mark scene as ready after a short delay
         setTimeout(() => {
           sceneReady = true;
+          wakeRuntime();
           // Re-setup camera view handlers now that scene is ready
           if (typeof setupCameraViewHandlers === 'function') {
             setupCameraViewHandlers();
@@ -7428,6 +7533,7 @@ export function createStandaloneViewerHTML(
           if (key === 'd') keys.d = true;
           if (key === 'q') keys.q = true;
           if (key === 'e') keys.e = true;
+          wakeRuntime();
         });
         
         document.addEventListener('keyup', (e) => {
@@ -7438,6 +7544,7 @@ export function createStandaloneViewerHTML(
           if (key === 'd') keys.d = false;
           if (key === 'q') keys.q = false;
           if (key === 'e') keys.e = false;
+          wakeRuntime();
         });
         
         // PERFORMANCE: Cache CSS3D panel references to avoid scene traversal every frame
@@ -7473,12 +7580,27 @@ export function createStandaloneViewerHTML(
         }
         window.__rebuildCSS3DCache = rebuildCSS3DCache;
         
-        // MATCH WORKING EXPORT: Start render loop AFTER model loads and loading overlay is hidden
-        // CRITICAL: Must run continuously to prevent black screen
+        // Render continuously only while interaction or animated weather requires it.
+        // Static presentations stop all scene traversal/rendering once settled.
         function animate() {
+          animationRequest = null;
           if (!isRendering) return;
-          requestAnimationFrame(animate);
-          controls.update();
+          runtimeStats.animationFrames++;
+
+          const controlsChanged = controls.update() === true;
+          const cameraMoved = !camera.position.equals(lastCameraPosition) ||
+            !camera.quaternion.equals(lastCameraQuaternion);
+          const movementActive = keys.w || keys.a || keys.s || keys.d || keys.q || keys.e;
+          const needsFullFrame = runtimeInvalidated || controlsChanged || cameraMoved ||
+            movementActive || !!transitionAnimation || weatherNeedsContinuousFrames;
+
+          if (!needsFullFrame) {
+            runtimeStats.idleSkippedFrames++;
+            return;
+          }
+
+          runtimeInvalidated = false;
+          runtimeStats.fullSceneFrames++;
           
           // LOD SYSTEM: Update LOD levels based on camera distance
           // Update LOD every frame (Three.js LOD.update is optimized internally)
@@ -7494,8 +7616,6 @@ export function createStandaloneViewerHTML(
           
           // PERFORMANCE: Only update billboards every N frames or when camera moves significantly
           billboardUpdateFrame++;
-          const cameraMoved = !camera.position.equals(lastCameraPosition) || 
-                              !camera.quaternion.equals(lastCameraQuaternion);
           const shouldUpdateBillboards = billboardUpdateFrame >= BILLBOARD_UPDATE_INTERVAL || cameraMoved;
           
           if (shouldUpdateBillboards) {
@@ -7615,7 +7735,12 @@ export function createStandaloneViewerHTML(
             if (frameCount % 10 === 0) {
               scene.traverse((obj) => {
                 if (obj instanceof THREE.Mesh || obj instanceof THREE.Group || obj instanceof THREE.Light) {
-                  if (!obj.visible && !obj.userData.isHelper && !obj.userData.isGroundedSkybox) {
+                  if (
+                    !obj.visible &&
+                    !obj.userData.isHelper &&
+                    !obj.userData.isGroundedSkybox &&
+                    canForceWebExportObjectVisible(obj)
+                  ) {
                     obj.visible = true;
                   }
                 }
@@ -8145,8 +8270,8 @@ export function createStandaloneViewerHTML(
                   
                   if (shouldBeHidden) {
                     obj.visible = false;
-                  } else if (!obj.visible) {
-                    // Only set visible if it was hidden - don't force visibility on everything
+                  } else if (!obj.visible && canForceWebExportObjectVisible(obj)) {
+                    // Repair incidental system visibility without overriding an Objects-panel hide.
                     obj.visible = true;
                   }
                 }
@@ -8333,13 +8458,17 @@ export function createStandaloneViewerHTML(
             
             renderer.render(scene, camera);
           }
+
+          // Schedule the next frame to settle damping/movement. If nothing remains
+          // active, that frame exits above without traversing or rendering again.
+          requestRuntimeFrame();
         }
         // CRITICAL: Build the panel cache BEFORE starting animation
         // This ensures billboard updates work from the first frame
         rebuildCSS3DCache();
         console.log('[WebExport] Rebuilt panel cache - canvasPanels:', canvasPanels.size, 'css3dPanels:', css3dPanels.size);
         
-        animate();
+        requestRuntimeFrame();
         
         // Ensure renderer is properly sized and configured
         function handleResize() {
@@ -8358,7 +8487,7 @@ export function createStandaloneViewerHTML(
         
         // Ensure scene is visible and camera can see it
         scene.traverse((obj) => {
-          if (obj instanceof THREE.Mesh || obj instanceof THREE.Group) {
+          if ((obj instanceof THREE.Mesh || obj instanceof THREE.Group) && canForceWebExportObjectVisible(obj)) {
             obj.visible = true;
           }
         });
@@ -8390,7 +8519,10 @@ export function createStandaloneViewerHTML(
 /**
  * Export scene for web hosting
  */
-export async function exportForWeb(options: Partial<WebExportOptions> = {}): Promise<WebExportResult> {
+export async function exportForWeb(
+  options: Partial<WebExportOptions> = {},
+  runtimeMode: WebExportRuntimeMode = 'cdn'
+): Promise<WebExportResult> {
   const defaultOptions: WebExportOptions = {
     includeModel: true,
     includeHDR: true,
@@ -8427,14 +8559,8 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
     console.warn('[WebExport] Failed to load hotspots:', error)
   }
 
-  // OPTIMIZATION: Run exports in parallel where possible for faster loading
-  // Use Web Workers for parallel thumbnail processing (multi-threading)
+  // Run independent model and thumbnail exports in parallel where possible.
   const cameraViews = Array.isArray(store.cameraViews) ? store.cameraViews : []
-  
-  // Create worker pool for parallel processing (if available)
-  const workerPool = defaultOptions.includeCameraViews && cameraViews.length > 0
-    ? new ExportWorkerPool()
-    : null
   
   // Use shared thumbnails from store first, generate missing ones
   // CRITICAL: This ensures consistency with CameraViewsPanel thumbnails
@@ -8483,11 +8609,6 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
           }
         }
         
-        // Clean up worker pool
-        if (workerPool) {
-          workerPool.terminate()
-        }
-        
         console.log(`[WebExport] Using ${thumbnails.size}/${cameraViews.length} thumbnails (${storeThumbnails.size} from store, ${missingThumbnails.length} generated)`)
         return thumbnails
       })()
@@ -8504,25 +8625,32 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
   // Wait for parallel operations
   const [thumbnails, modelBlob] = await Promise.all([thumbnailsPromise, modelBlobPromise])
 
-  // Export HDR - try to get from store first (custom HDR file), then fallback to scene environment
+  // Export HDR only when the original Radiance source bytes are available.
+  // A rendered scene texture cannot safely be renamed or reconstructed as .hdr.
   let hdrBlob: Blob | null = null
   if (defaultOptions.includeHDR) {
-    // First, try to export the custom HDR file if it exists
     if (store.hdrFile) {
-      hdrBlob = store.hdrFile
+      if (await isRadianceHDRBlob(store.hdrFile)) {
+        hdrBlob = store.hdrFile
+      } else {
+        console.warn('[WebExport] The stored environment is not a Radiance HDR file; omitting environment.hdr')
+      }
     } else if (store.hdrUrl) {
-      // If we have a URL, try to fetch it
       try {
         const response = await fetch(store.hdrUrl)
         if (response.ok) {
-          hdrBlob = await response.blob()
+          const fetchedBlob = await response.blob()
+          if (await isRadianceHDRBlob(fetchedBlob)) {
+            hdrBlob = fetchedBlob
+          } else {
+            console.warn('[WebExport] The environment URL did not return Radiance HDR bytes; omitting environment.hdr')
+          }
         }
       } catch (error) {
-        console.warn('Failed to fetch HDR from URL, falling back to scene environment:', error)
+        console.warn('[WebExport] Failed to fetch the original HDR source; omitting environment.hdr:', error)
       }
     }
-    
-    // Fallback to scene environment if no custom HDR file/URL
+
     if (!hdrBlob) {
       hdrBlob = await exportHDR(scene)
     }
@@ -8693,16 +8821,33 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
   const exportTimestamp = Date.now()
   const exportDate = new Date().toISOString()
   
+  const resolvedHdrState = resolveWebExportHdrState({
+    requested: defaultOptions.includeHDR,
+    hasRadianceSource: Boolean(hdrBlob),
+    editorEnabled: store.hdrEnabled,
+    editorGroundProjectionEnabled: store.hdrGroundProjectionEnabled
+  })
+  const resolvedOptions: WebExportOptions = {
+    ...defaultOptions,
+    includeHDR: resolvedHdrState.includeHDR
+  }
+
   const config = {
     version: '2.1.0', // Bumped version to include model modifications info
     exportedAt: exportDate,
     exportTimestamp: exportTimestamp, // Add timestamp for cache-busting
-    options: defaultOptions,
+    options: resolvedOptions,
     // Top-level presentation timing (standalone HTML player reads these directly)
-    transitionDuration: defaultOptions.transitionDuration,
-    viewHoldDuration: defaultOptions.viewHoldDuration,
-    autoPlay: defaultOptions.autoPlay,
-    loop: defaultOptions.loop,
+    transitionDuration: resolvedOptions.transitionDuration,
+    viewHoldDuration: resolvedOptions.viewHoldDuration,
+    autoPlay: resolvedOptions.autoPlay,
+    loop: resolvedOptions.loop,
+
+    runtime: {
+      mode: runtimeMode,
+      versions: WEB_EXPORT_RUNTIME_VERSIONS,
+      coreRuntimeBundled: runtimeMode === 'bundled'
+    },
 
     assets: {
       basePath: './',
@@ -8730,12 +8875,12 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
     
     // HDR Settings
     hdr: {
-      enabled: store.hdrEnabled,
+      enabled: resolvedHdrState.enabled,
       intensity: store.hdrIntensity,
       rotationAzimuth: store.hdrRotationAzimuth,
       rotationElevation: store.hdrRotationElevation,
       backgroundVisible: store.hdrBackgroundVisible,
-      groundProjectionEnabled: store.hdrGroundProjectionEnabled,
+      groundProjectionEnabled: resolvedHdrState.groundProjectionEnabled,
       groundProjectionHeight: store.hdrGroundProjectionHeight,
       groundProjectionRadius: store.hdrGroundProjectionRadius,
       groundProjectionResolution: store.hdrGroundProjectionResolution,
@@ -8862,15 +9007,12 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
   }
 
   // Create HTML (pass config so template can use settings)
-  const htmlOptions: WebExportOptions = {
-    ...defaultOptions,
-    includeHDR: defaultOptions.includeHDR && !!hdrBlob
-  }
   const html = createStandaloneViewerHTML(
-    htmlOptions,
+    resolvedOptions,
     defaultOptions.includeCameraViews ? cameraViews : [],
     thumbnails,
-    config
+    config,
+    runtimeMode
   )
 
   // Create config blob
@@ -8921,15 +9063,22 @@ export async function exportForWeb(options: Partial<WebExportOptions> = {}): Pro
     }
   }
 
+  const modelAttributions = collectModelAttributions(scene)
+  const attributionFile = modelAttributions.length > 0
+    ? new Blob([formatModelAttributionNotice(modelAttributions)], { type: 'text/plain;charset=utf-8' })
+    : undefined
+
   return {
     html: htmlWithThumbnails,
     modelFile: modelBlob,
     hdrFile: hdrBlob || undefined,
+    attributionFile,
     configFile: configBlob,
     thumbnails: thumbnailBlobs.size > 0 ? thumbnailBlobs : undefined,
     assets: {
       model: modelBlob ? 'model.glb' : undefined,
       hdr: hdrBlob ? 'environment.hdr' : undefined,
+      attribution: attributionFile ? 'MODEL_ATTRIBUTIONS.txt' : undefined,
       config: 'config.json',
       thumbnails: thumbnailFilenames.size > 0 ? thumbnailFilenames : undefined
     }
@@ -9236,12 +9385,13 @@ export async function downloadWebExport(
 ): Promise<void> {
   try {
     onProgress?.(10, 'Starting export...')
-    
-  const result = await exportForWeb(options)
+
+    // ZIP is the production/default artifact and carries its exact runtime files.
+    // Individual-file mode retains pinned CDN modules because browsers commonly
+    // block a burst of auxiliary downloads.
+    const exportAsZip = options.exportAsZip !== false
+    const result = await exportForWeb(options, exportAsZip ? 'bundled' : 'cdn')
     onProgress?.(30, 'Exporting assets...')
-    
-    // Check if user wants ZIP or individual files
-    const exportAsZip = options.exportAsZip !== false // Default to true if not specified
     
     if (!exportAsZip) {
       // Download individual files
@@ -9283,6 +9433,16 @@ export async function downloadWebExport(
         onProgress?.(80, 'Downloaded HDR file...')
         await new Promise(resolve => setTimeout(resolve, 100))
   }
+
+      if (result.attributionFile && result.assets.attribution) {
+        const attributionUrl = URL.createObjectURL(result.attributionFile)
+        const attributionLink = document.createElement('a')
+        attributionLink.href = attributionUrl
+        attributionLink.download = result.assets.attribution
+        attributionLink.click()
+        URL.revokeObjectURL(attributionUrl)
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
   
   // Download config
   const configUrl = URL.createObjectURL(result.configFile)
@@ -9345,10 +9505,24 @@ export async function downloadWebExport(
       onProgress?.(60, 'Adding HDR file...')
       zip.file(result.assets.hdr, result.hdrFile)
     }
+
+    if (result.attributionFile && result.assets.attribution) {
+      zip.file(result.assets.attribution, result.attributionFile)
+    }
     
     // Add config file
     zip.file(result.assets.config, result.configFile)
     onProgress?.(70, 'Adding config file...')
+
+    // Runtime modules are loaded only when producing a ZIP, keeping the main
+    // viewer's startup bundle unchanged while making the core artifact runtime
+    // independent of third-party networks. User-authored external embeds still
+    // require their respective network origins.
+    const { getBundledWebExportRuntimeFiles } = await import('./webExportRuntimeAssets')
+    for (const [filename, source] of getBundledWebExportRuntimeFiles()) {
+      zip.file(filename, source)
+    }
+    onProgress?.(75, 'Adding pinned viewer runtime...')
     
     // Add thumbnails
     if (result.thumbnails && result.assets.thumbnails) {
@@ -9445,4 +9619,3 @@ export async function downloadWebExport(
     throw error
   }
 }
-

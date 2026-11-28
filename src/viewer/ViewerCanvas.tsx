@@ -5325,7 +5325,8 @@ export default function ViewerCanvas({ onViewerReady }: ViewerCanvasProps) {
     renderer.setPixelRatio(effectivePixelRatio)
   }, [pixelRatio, maxPixelRatio, upscalingEnabled, upscalingQuality, weatherQualityForPixelRatio])
 
-  // Resize viewer when panels toggle and re-center selected object
+  // Only an actual viewport resize should re-center the selection.
+  const previousPanelViewport = useRef<{ width: number; height: number } | null>(null)
   useEffect(() => {
     if (!viewerRef.current) return
     const { renderer, camera, frameObject, pivotWrappers, controls } = viewerRef.current
@@ -5338,6 +5339,9 @@ export default function ViewerCanvas({ onViewerReady }: ViewerCanvasProps) {
       const rect = containerRef.current.getBoundingClientRect()
       const width = rect.width
       const height = rect.height
+      const previous = previousPanelViewport.current
+      const resized = previous && (previous.width !== width || previous.height !== height)
+      previousPanelViewport.current = { width, height }
 
               // Update camera and renderer size
         camera.aspect = width / height
@@ -5369,7 +5373,7 @@ export default function ViewerCanvas({ onViewerReady }: ViewerCanvasProps) {
       const transformControlsDragging = (viewerRef.current?.transformControls as any)?.dragging || false
       
       const currentSelected = useAppStore.getState().selectedObject
-      if (currentSelected && !transformControlsDragging) {
+      if (resized && currentSelected && !transformControlsDragging) {
         // Get the pivot wrapper if it exists, otherwise use the object itself
         const pivot = pivotWrappers?.get(currentSelected)
         const objectToFrame = pivot || currentSelected

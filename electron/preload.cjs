@@ -5,5 +5,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getStreetsGLBaseUrl: () => ipcRenderer.invoke('app:get-streets-gl-base-url'),
   replicateStatus: () => ipcRenderer.invoke('replicate:status'),
   replicateRequest: (request) => ipcRenderer.invoke('replicate:request', request),
+  saveProjectAs: (format, bytes) => ipcRenderer.invoke('project:save-as', format, bytes),
   isElectron: true
 })

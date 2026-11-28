@@ -74,12 +74,18 @@
   font-size: clamp(1.1em, 1.2em, 1.3em);
 }
 
-.toolbar-button:hover:not(:disabled) {
+.toolbar-button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: rgba(255, 255, 255, 0.2);
   border-color: rgba(255, 255, 255, 0.3);
 }
 
 .toolbar-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.toolbar-button[aria-disabled="true"],
+.toolbar-icon-button[aria-disabled="true"] {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -189,6 +195,16 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.toolbar-section-card.is-collapsed .toolbar-section-header {
+  margin-bottom: 0;
 }
 
 .toolbar-section-body {
@@ -381,7 +397,7 @@
 
 .toolbar-url-action .url-input {
   flex: 1 1 auto;
-  min-width: 140px;
+  min-width: 0;
   width: 100%;
 }
 
@@ -391,12 +407,13 @@
 }
 
 .toolbar-item.span-2 {
+  max-width: none;
   flex: 0 1 calc(var(--toolbar-item-max) * 2 + var(--toolbar-row-gap-x));
   min-width: calc(var(--toolbar-item-min) * 2 + var(--toolbar-row-gap-x));
 }
 
 .toolbar-item.span-2 .toolbar-action-content > .toolbar-url-action {
-  min-width: min(320px, calc(var(--toolbar-item-max) * 2 + var(--toolbar-row-gap-x)));
+  min-width: 0;
 }
 
 .toolbar-label {
@@ -592,7 +609,7 @@
 }
 
 .toolbar-icon-button.active,
-.toolbar-icon-button:hover {
+.toolbar-icon-button:not([aria-disabled="true"]):hover {
   background: rgba(100, 150, 255, 0.25);
   border-color: rgba(100, 150, 255, 0.55);
 }
@@ -738,11 +755,37 @@
     --toolbar-button-padding-y: 2px;
     --toolbar-button-padding-x: 6px;
     --toolbar-card-min: clamp(200px, 42vw, 260px);
+    box-sizing: border-box;
+    max-width: 100vw;
+    overflow-x: hidden;
+  }
+
+  .toolbar-header {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .toolbar-header-left,
+  .toolbar-header-right {
+    flex-wrap: wrap;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .toolbar-header-right {
+    justify-content: flex-start;
+  }
+
+  .toolbar-hint {
+    flex-basis: 100%;
+    max-width: none;
   }
 
   .toolbar-grid {
     gap: 8px;
     max-height: 48vh;
+    min-width: 0;
+    overflow-x: hidden;
   }
 
   .toolbar-section-card {
@@ -784,6 +827,9 @@
   .section-developing {
     min-width: 0;
     flex: 1 1 auto;
+    grid-column: auto;
+    max-width: none;
+    width: 100%;
   }
 
   .toolbar-header {
@@ -814,4 +860,3 @@
     transition: none;
   }
 }
-

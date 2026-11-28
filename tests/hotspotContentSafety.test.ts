@@ -75,7 +75,8 @@ describe('web export HTML encoding', () => {
     expect(html).not.toContain('<img src=x onerror=alert(1)>')
     expect(html).not.toContain('<script>alert(1)</script>')
     expect(html).not.toContain("parentElement.innerHTML=")
-    expect(html).toMatch(/onerror="this\.style\.display='none'"/)
+    expect(html).not.toMatch(/class="camera-view-thumbnail"\s+onerror=/)
+    expect(html).toContain("thumbnail.addEventListener('error'")
   })
 
   it('encodes config so </script> and line separators cannot break the script tag', () => {

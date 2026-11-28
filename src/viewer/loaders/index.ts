@@ -1,3 +1,4 @@
+import { rememberModelSource } from '../../utils/projectAssetSources'
 import { detectFormat, isGaussianSplatPly, ModelFormat } from '../../lib/detectFormat'
 import { LoadedModel } from '../useViewer'
 import { loadGLTF } from './gltfLoader'
@@ -22,6 +23,7 @@ export interface LoadSource {
 }
 
 export async function loadModel(source: LoadSource, onProgress?: (progress: number) => void): Promise<LoadedModel> {
+  let downloadedSourceFile: File | undefined
   let format: ModelFormat = 'unknown'
   let data: ArrayBuffer | string | File
   let baseUrl = source.url || ''
@@ -149,6 +151,8 @@ export async function loadModel(source: LoadSource, onProgress?: (progress: numb
       }
       
       data = await response.arrayBuffer()
+      const fileName = urlObj.pathname.split('/').pop() || 'Imported Model'
+      downloadedSourceFile = new File([data], fileName, { type: response.headers.get('content-type') || 'application/octet-stream' })
       promoteGaussianSplatPlyFormat(data)
       
       // If format is still unknown, try to detect from ArrayBuffer content
@@ -275,6 +279,10 @@ export async function loadModel(source: LoadSource, onProgress?: (progress: numb
     }, 60000) // 60 second timeout
   })
 
-  return Promise.race([loadPromise, timeoutPromise])
+  const model = await Promise.race([loadPromise, timeoutPromise])
+  if (downloadedSourceFile) model.sourceFile = downloadedSourceFile
+  const original = source.file ?? model.sourceFile
+  if (original) rememberModelSource(model.scene, original, source.textureFiles)
+  return model
 }
 

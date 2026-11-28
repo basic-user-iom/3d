@@ -13,6 +13,15 @@ import './TransformPanel.css'
 // Cache the transform icon data URL
 let transformIconDataUrl: string | null = null
 
+function readTransform(object: THREE.Object3D) {
+  const pivot = object.parent?.userData.originalModel === object ? object.parent : null
+  return {
+    position: pivot ? pivot.getWorldPosition(new THREE.Vector3()) : object.position.clone(),
+    rotation: pivot ? new THREE.Euler().setFromQuaternion(pivot.getWorldQuaternion(new THREE.Quaternion())) : object.rotation.clone(),
+    scale: object.scale.clone()
+  }
+}
+
 export default function TransformPanel() {
   // Generate transform icon once
   if (!transformIconDataUrl) {
@@ -47,6 +56,21 @@ export default function TransformPanel() {
   const [rotation, setRotation] = useState({ x: 0, y: 0, z: 0 })
   const [scale, setScale] = useState({ x: 1, y: 1, z: 1 })
   const [isMinimized, setIsMinimized] = useState(false)
+  const numericEdit = useRef<{ object: THREE.Object3D; before: ReturnType<typeof readTransform> } | null>(null)
+  function beginNumericEdit() {
+    if (selectedObject) numericEdit.current = { object: selectedObject, before: readTransform(selectedObject) }
+  }
+  function finishNumericEdit() {
+    const edit = numericEdit.current
+    numericEdit.current = null
+    if (!edit) return
+    const after = readTransform(edit.object)
+    if (after.position.equals(edit.before.position) && after.rotation.equals(edit.before.rotation) &&
+        after.scale.equals(edit.before.scale)) return
+    useAppStore.getState().addToUndoStack({
+      type: 'transform-change', object: edit.object, previousTransform: edit.before, newTransform: after
+    })
+  }
   const panelRef = useRef<HTMLDivElement | null>(null)
   
   // Calculate stacking offset for right-side panels
@@ -398,7 +422,7 @@ export default function TransformPanel() {
         </div>
       </div>
       
-      <div className="transform-panel-content compact">
+      <div className="transform-panel-content compact" onFocus={beginNumericEdit} onBlur={finishNumericEdit}>
         <div className="transform-section">
           <h4>Position</h4>
           <div className="vector-inputs">

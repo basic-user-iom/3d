@@ -1,6 +1,6 @@
 {
   "name": "3d-test-software",
-  "version": "3.19.2",
+  "version": "3.19.3",
   "description": "Beta desktop and web 3D model viewer built with React, Vite, and Three.js.",
   "author": "Mirjan",
   "license": "MIT",
@@ -125,6 +125,7 @@
       "electron/main.cjs",
       "electron/auto-updater.cjs",
       "electron/preload.cjs",
+      "electron/projectFileSave.cjs",
       "streets-gl-alt/build/**/*",
       "package.json"
     ],

@@ -1,4 +1,13 @@
 import type * as THREE from 'three'
+import { disposeObject3DSubtree } from '../viewer/utils/disposeObject3D'
+
+/** Thrown when a project cannot be opened and the live scene must stay as it was. */
+export class ProjectScenePreservedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ProjectScenePreservedError'
+  }
+}
 
 /**
  * DATA-2: Collect project-owned scene roots that would be cleared during a load.
@@ -93,5 +102,26 @@ export function discardStagedSceneRoots(
     if (obj.parent) {
       obj.parent.remove(obj)
     }
+    disposeObject3DSubtree(obj)
+  }
+}
+
+/**
+ * Release project roots after a committed swap, or failed-project roots after
+ * rollback. Roots still attached to the live scene are deliberately preserved.
+ */
+export function disposeDetachedSceneRoots(
+  scene: THREE.Scene,
+  roots: readonly THREE.Object3D[]
+): void {
+  const disposed = new Set<THREE.Object3D>()
+  for (const obj of roots) {
+    if (disposed.has(obj)) continue
+    disposed.add(obj)
+    if (obj.parent === scene || scene.children.includes(obj)) continue
+    if (obj.parent) {
+      obj.parent.remove(obj)
+    }
+    disposeObject3DSubtree(obj)
   }
 }

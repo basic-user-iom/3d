@@ -67,6 +67,7 @@ export {
 } from './streetsGLResyncCoordinator'
 
 export interface LoadedModel {
+  sourceFile?: File
   scene: THREE.Object3D
   animations: THREE.AnimationClip[]
   userData?: any
@@ -2132,7 +2133,7 @@ export function useViewer() {
     const storeAtStart = useAppStore.getState()
     const cityModeStreetsGL =
       storeAtStart.renderMode === 'city' &&
-      storeAtStart.streetsGLIframeOverlay
+      storeAtStart.streetsGLIframeOverlay && !sharedViewer
 
     // Industry-standard: Wait for viewer to be fully initialized before loading models
     // This prevents race conditions where files are loaded before the viewer is ready.
@@ -3105,7 +3106,7 @@ export function useViewer() {
     const storeAtStart = useAppStore.getState()
     const cityModeStreetsGL =
       storeAtStart.renderMode === 'city' &&
-      storeAtStart.streetsGLIframeOverlay
+      storeAtStart.streetsGLIframeOverlay && !sharedViewer
 
     let attempts = 0
     const maxAttempts = 100
@@ -3161,23 +3162,7 @@ export function useViewer() {
       })
       model.scene.userData.fileUrl = url
 
-      try {
-        const response = await fetch(url, { signal: loadHandle.signal })
-        assertViewerSessionCurrent(loadHandle, model)
-        if (response.ok) {
-          const blob = await response.blob()
-          assertViewerSessionCurrent(loadHandle, model)
-          const regFile = new File([blob], fileName, { type: blob.type || 'application/octet-stream' })
-          fileRegistry.registerModelFile(fileName, regFile)
-        }
-      } catch (error) {
-        if (error instanceof ViewerLoadAbortedError) throw error
-        if ((error as any)?.name === 'AbortError') {
-          discardStaleLoadedModel(model)
-          throw new ViewerLoadAbortedError()
-        }
-        console.warn(`[FileRegistry] Could not fetch and register file from URL ${url}:`, error)
-      }
+      if (model.sourceFile) fileRegistry.registerModelFile(fileName, model.sourceFile)
 
       model.scene.visible = false
       model.scene.userData.renderInStreetsGL = true
@@ -3292,29 +3277,8 @@ export function useViewer() {
     // Store the URL for project save/load
     model.scene.userData.fileUrl = url
     
-    // IMPROVED: Try to fetch and register the file for project save/load
-    // This allows us to embed file data when saving projects
-    try {
-      const response = await fetch(url, { signal: loadHandle.signal })
-      assertViewerLoadCurrent(loadHandle, viewer, sharedViewer, model)
-      if (response.ok) {
-        const blob = await response.blob()
-        assertViewerLoadCurrent(loadHandle, viewer, sharedViewer, model)
-        const file = new File([blob], fileName, { type: blob.type || 'application/octet-stream' })
-        fileRegistry.registerModelFile(fileName, file)
-        console.log(`[FileRegistry] Registered model file from URL: ${fileName} (${(file.size / 1024 / 1024).toFixed(2)} MB)`)
-      }
-    } catch (error) {
-      if (error instanceof ViewerLoadAbortedError) throw error
-      if ((error as any)?.name === 'AbortError') {
-        discardStaleLoadedModel(model)
-        throw new ViewerLoadAbortedError()
-      }
-      // If fetch fails (CORS, network error, etc.), just log a warning
-      // The fileUrl will still be saved for reference
-      console.warn(`[FileRegistry] Could not fetch and register file from URL ${url}:`, error)
-    }
-    
+    if (model.sourceFile) fileRegistry.registerModelFile(fileName, model.sourceFile)
+
     // Check if Streets GL overlay is enabled - if so, hide model in main scene (it will be rendered in Streets GL)
     // BUT: Revit models should always be visible in main viewer
     const store = useAppStore.getState()

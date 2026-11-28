@@ -1,4 +1,4 @@
-// @ts-nocheck
+import { extractModelAttribution } from '../../utils/modelAttribution'
 
 import * as THREE from 'three'
 import { GLTFLoader, DRACOLoader, KTX2Loader } from 'three-stdlib'
@@ -198,11 +198,11 @@ export function applyDispersionToMaterial(material: THREE.MeshPhysicalMaterial, 
   // Store original onBeforeCompile if it exists
   const originalOnBeforeCompile = material.onBeforeCompile
   
-  material.onBeforeCompile = (shader: THREE.Shader) => {
+  material.onBeforeCompile = (shader, renderer) => {
     try {
       // Call original onBeforeCompile if it exists
       if (originalOnBeforeCompile) {
-        originalOnBeforeCompile(shader)
+        originalOnBeforeCompile.call(material, shader, renderer)
       }
       
       // Add dispersion uniform
@@ -583,6 +583,8 @@ export async function loadGLTF(
   const result = await new Promise<LoadedModel>((resolve, reject) => {
     const onLoad = (gltf: any) => {
       const scene = gltf.scene
+      const attribution = extractModelAttribution(gltf.asset)
+      if (attribution) scene.userData.modelAttribution = attribution
       // Industry-standard: Mark imported models with exclusion flags to prevent sky/environmental effects from modifying them
       scene.userData.isModel = true
       scene.userData.excludeFromSkyModifications = true
@@ -605,7 +607,7 @@ export async function loadGLTF(
         if (child instanceof THREE.Mesh && child.material) {
           const materials = Array.isArray(child.material) ? child.material : [child.material]
           materials.forEach((mat: THREE.Material) => {
-            mat.fog = false // Fog only affects lighting, not imported object textures
+            if ('fog' in mat) mat.fog = false // Fog only affects lighting, not imported object textures
             
             // Industry-standard depth masking: Ensure imported models occlude background/sky
             mat.depthTest = true // Enable depth testing

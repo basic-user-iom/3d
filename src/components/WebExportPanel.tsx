@@ -1,5 +1,6 @@
-import { useState, useRef } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { downloadWebExport, previewWebExport, WebExportOptions } from '../utils/webExport'
+import { canIncludeWebExportCameraViews } from '../utils/webExportOptions'
 import { useAppStore } from '../store/useAppStore'
 import { useFloatingPanel } from '../hooks/useFloatingPanel'
 import FloatingPanelHeader from './FloatingPanelHeader'
@@ -8,10 +9,11 @@ import './WebExportPanel.css'
 
 export default function WebExportPanel() {
   const { cameraViews, showWebExportPanel, toggleWebExportPanel } = useAppStore()
+  const cameraViewsAvailable = canIncludeWebExportCameraViews(cameraViews)
   const [options, setOptions] = useState<Partial<WebExportOptions>>({
     includeModel: true,
     includeHDR: true,
-    includeCameraViews: true,
+    includeCameraViews: cameraViewsAvailable,
     includeAnimations: true,
     presentationMode: true,
     transitionDuration: 2.0,
@@ -28,6 +30,17 @@ export default function WebExportPanel() {
   const [exportProgress, setExportProgress] = useState(0)
   const [isMinimized, setIsMinimized] = useState(false)
   const [isPreviewing, setIsPreviewing] = useState(false)
+
+  // Camera views are optional content. If the last view is removed while this
+  // panel is open, keep Preview/Export usable by switching the unavailable
+  // option off instead of turning it into an unexplained hard prerequisite.
+  useEffect(() => {
+    if (!cameraViewsAvailable) {
+      setOptions((current) => current.includeCameraViews
+        ? { ...current, includeCameraViews: false }
+        : current)
+    }
+  }, [cameraViewsAvailable])
   
   const panelRef = useRef<HTMLDivElement | null>(null)
   const PANEL_WIDTH = 400
@@ -134,10 +147,15 @@ export default function WebExportPanel() {
             <label className="checkbox-label">
               <input
                 type="checkbox"
-                checked={options.includeCameraViews ?? true}
+                checked={options.includeCameraViews ?? cameraViewsAvailable}
+                disabled={!cameraViewsAvailable}
                 onChange={(e) => setOptions({ ...options, includeCameraViews: e.target.checked })}
+                title={cameraViewsAvailable ? 'Include saved camera views' : 'No saved camera views to include'}
               />
-              <span>Include Camera Views ({(cameraViews || []).length} views)</span>
+              <span>
+                Include Camera Views ({(cameraViews || []).length} views)
+                {!cameraViewsAvailable && ' — skipped'}
+              </span>
             </label>
 
             <label className="checkbox-label">
@@ -263,14 +281,19 @@ export default function WebExportPanel() {
             <ul>
               <li><code>index.html</code> - Standalone viewer</li>
               {options.includeModel && <li><code>model.glb</code> - 3D model with all objects</li>}
-              {options.includeHDR && <li><code>environment.hdr</code> - HDR environment map</li>}
+              {options.includeModel && (
+                <li><code>MODEL_ATTRIBUTIONS.txt</code> - source/license notice when model metadata provides it</li>
+              )}
+              {options.includeHDR && (
+                <li><code>environment.hdr</code> - original Radiance HDR environment, when available</li>
+              )}
               {options.includeCameraViews && <li>Camera views with preview thumbnails (like in camera mode)</li>}
               <li><code>config.json</code> - All settings (lighting, weather, water, adjustments)</li>
               <li>Last view from project (current camera position)</li>
             </ul>
             <p className="info-text">
-              Upload all files to your web server. The viewer uses CDN-hosted Three.js for optimal performance.
-              Use the Preview button to see how it will look before exporting.
+              ZIP exports include a pinned local viewer runtime. Individual-file exports use pinned CDN modules.
+              Upload the complete output and use Preview to verify it before publishing.
             </p>
           </div>
 
@@ -308,4 +331,3 @@ export default function WebExportPanel() {
     </div>
   )
 }
-

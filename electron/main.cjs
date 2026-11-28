@@ -1,5 +1,6 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron')
 const fs = require('fs')
+const { writeProjectAtomically } = require('./projectFileSave.cjs')
 const http = require('http')
 const path = require('path')
 const { spawn } = require('child_process')
@@ -567,6 +568,30 @@ function isAllowedAppNavigation(rawUrl, viewerIndexPath) {
 async function bootstrapDesktopApp() {
   // SEC-4: load REPLICATE_API_TOKEN for main-process proxy only (never expose to renderer).
   loadReplicateEnvFile(path.resolve(__dirname, '..'))
+
+  ipcMain.handle('project:save-as', async (event, format, bytes) => {
+    const owner = mainWindow
+    if (!owner || event.sender !== owner.webContents || event.senderFrame !== owner.webContents.mainFrame ||
+        !isAllowedAppNavigation(event.senderFrame.url, getViewerIndexPath())) {
+      throw new Error('Open the viewer window to save a project.')
+    }
+    if (format !== 'json' && format !== 'zip') throw new Error('Unknown project format.')
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 ||
+        bytes.byteLength > (format === 'zip' ? 512 : 250) * 1024 * 1024) {
+      throw new Error('Project size outside the supported range.')
+    }
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const result = await dialog.showSaveDialog(owner, {
+      defaultPath: 'viewer-project-' + timestamp + '.' + format,
+      filters: [{ name: format === 'zip' ? 'Packaged project' : 'Project snapshot', extensions: [format] }]
+    })
+    if (result.canceled || !result.filePath) return false
+    if (path.extname(result.filePath).toLowerCase() !== '.' + format) {
+      throw new Error('Choose a file with the .' + format + ' extension.')
+    }
+    await writeProjectAtomically(result.filePath, bytes)
+    return true
+  })
 
   ipcMain.handle('app:start-streets-gl-server', async () => {
     try {

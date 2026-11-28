@@ -11,6 +11,7 @@ interface ImportMeta {
 
 // Electron preload API (only present when running in Electron desktop app)
 interface ElectronAPI {
+  saveProjectAs?: (format: 'json' | 'zip', bytes: Uint8Array) => Promise<boolean>
   startStreetsGLServer: () => Promise<{
     started: boolean
     message: string

@@ -6,11 +6,7 @@
 import * as THREE from 'three'
 import {
   WEB_EXPORT_IQ_CLOUD_FRAGMENT_SHADER,
-  WEB_EXPORT_IQ_CLOUD_VERTEX_SHADER,
-  webExportIqCloudBand,
-  webExportIqRaymarchSteps,
-  webExportIqSkyExposure,
-  webExportIqWindSpeed
+  WEB_EXPORT_IQ_CLOUD_VERTEX_SHADER
 } from './webExportIqCloudSky'
 
 export const WEB_EXPORT_FOG_DENSITY_SCALE = 0.015
@@ -532,7 +528,15 @@ export function generateWebExportWeatherRuntimeJs(): string {
           if (assetMap && assetMap['./' + modelKey]) return assetMap['./' + modelKey];
         }
       }
-      const base = (configured && configured.basePath) || window.__webExportBaseUrl || document.baseURI || window.location.href;
+      const fallbackBase = window.__webExportBaseUrl || document.baseURI || window.location.href;
+      let base = fallbackBase;
+      if (configured && configured.basePath) {
+        try {
+          base = new URL(configured.basePath, fallbackBase).href;
+        } catch (e) {
+          console.warn('[WebExport] Failed to resolve configured asset base:', configured.basePath, e);
+        }
+      }
       try {
         return new URL(relativePath, base).href;
       } catch (e) {

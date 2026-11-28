@@ -217,7 +217,7 @@ export function restoreMaterialFixture(saved: SavedMaterialFixture): THREE.Mater
 export function applySavedMaterialsInPlace(
   liveRoot: THREE.Object3D,
   savedChildren: SavedHierarchyNodeWithMaterials[] | undefined,
-  restoreMaterial: (saved: SavedMaterialFixture) => THREE.Material = restoreMaterialFixture
+  restoreMaterial: (saved: SavedMaterialFixture, original?: THREE.Material) => THREE.Material = restoreMaterialFixture
 ): void {
   if (!savedChildren || savedChildren.length === 0) return
 
@@ -237,11 +237,9 @@ export function applySavedMaterialsInPlace(
       savedChild.materials &&
       savedChild.materials.length > 0
     ) {
-      if (savedChild.materials.length === 1) {
-        liveChild.material = restoreMaterial(savedChild.materials[0])
-      } else {
-        liveChild.material = savedChild.materials.map((m) => restoreMaterial(m))
-      }
+      const original = Array.isArray(liveChild.material) ? liveChild.material : [liveChild.material]
+      const materials = savedChild.materials.map((saved, i) => restoreMaterial(saved, original[i]))
+      liveChild.material = materials.length === 1 ? materials[0] : materials
     }
 
     applySavedMaterialsInPlace(liveChild, savedChild.children, restoreMaterial)
@@ -255,7 +253,7 @@ export function applySavedMaterialsInPlace(
 export function applySavedImportedInstanceInPlace(
   liveRoot: THREE.Object3D,
   saved: SavedHierarchyNodeWithMaterials,
-  restoreMaterial: (saved: SavedMaterialFixture) => THREE.Material = restoreMaterialFixture
+  restoreMaterial: (saved: SavedMaterialFixture, original?: THREE.Material) => THREE.Material = restoreMaterialFixture
 ): void {
   applySavedTransformToObject(liveRoot, saved)
   if (typeof saved.instanceId === 'string' && saved.instanceId.trim() !== '') {

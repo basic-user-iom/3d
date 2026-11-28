@@ -1,3 +1,10 @@
+import {
+  confirmDiscardDirtyProject,
+  getProjectDirtyRevision,
+  installProjectDirtyGuard,
+  markProjectSavedIfRevisionUnchanged
+} from '../utils/projectDirtyState'
+import { installProjectDirtyStoreTracking } from '../utils/projectDirtyStoreTracking'
 import { useRef, useState, useEffect, useMemo, Fragment } from 'react'
 import type { ChangeEvent } from 'react'
 import * as THREE from 'three'
@@ -135,10 +142,29 @@ export default function Toolbar() {
     transformIconDataUrl = createTransformIconDataUrl(64)
   }
   
+  const [textureQuestion, setTextureQuestion] = useState('')
+  const textureDialog = useRef<HTMLDialogElement>(null)
+  const resolveTextureChoice = useRef<((value: string) => void) | null>(null)
+  const chooseTextureFormat = (value: string) => {
+    const resolve = resolveTextureChoice.current
+    resolveTextureChoice.current = null
+    textureDialog.current?.close()
+    setTextureQuestion('')
+    resolve?.(value)
+  }
+  useEffect(() => {
+    if (textureQuestion && !textureDialog.current?.open) textureDialog.current?.showModal()
+  }, [textureQuestion])
+  useEffect(() => () => { resolveTextureChoice.current?.('cancel') }, [])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const urlInputRef = useRef<HTMLInputElement>(null)
   const projectFileInputRef = useRef<HTMLInputElement>(null)
+  const [collapsedSections, setCollapsedSections] = useState<Partial<Record<MenuSectionId, boolean>>>({ developing: true })
+  const [showSaveMenu, setShowSaveMenu] = useState(false)
+  const saveMenuRef = useRef<HTMLDivElement>(null)
+  const saveButtonRef = useRef<HTMLButtonElement>(null)
+
   const [url, setUrl] = useState('')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [isMenuOpen, setIsMenuOpen] = useState(true)
@@ -162,6 +188,51 @@ export default function Toolbar() {
       document.removeEventListener('MSFullscreenChange', handleFullscreenChange)
     }
   }, [])
+  
+  useEffect(() => {
+    if (!showSaveMenu) return
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!saveMenuRef.current?.contains(event.target as Node)) {
+        setShowSaveMenu(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setShowSaveMenu(false)
+        saveButtonRef.current?.focus()
+        return
+      }
+
+      if (!saveMenuRef.current?.contains(event.target as Node)) return
+      const items = Array.from(
+        saveMenuRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+      )
+      if (items.length === 0) return
+      const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+      let nextIndex: number | null = null
+      if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1) % items.length
+      if (event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + items.length) % items.length
+      if (event.key === 'Home') nextIndex = 0
+      if (event.key === 'End') nextIndex = items.length - 1
+      if (nextIndex !== null) {
+        event.preventDefault()
+        items[nextIndex].focus()
+      }
+    }
+
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    const focusTimer = window.setTimeout(() => {
+      saveMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+    }, 0)
+    return () => {
+      window.clearTimeout(focusTimer)
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [showSaveMenu])
   
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -309,6 +380,16 @@ export default function Toolbar() {
   useEffect(() => {
     loadMenuLayoutFromStorage()
   }, [loadMenuLayoutFromStorage])
+
+
+  useEffect(() => {
+    const removeBeforeUnloadGuard = installProjectDirtyGuard()
+    const removeStoreTracking = installProjectDirtyStoreTracking()
+    return () => {
+      removeStoreTracking()
+      removeBeforeUnloadGuard()
+    }
+  }, [])
 
 
   const handleDragStart = (
@@ -627,25 +708,31 @@ export default function Toolbar() {
   }
 
   const handleSaveProject = async (packaged: boolean = false, chooseFolder: boolean = false) => {
+    const saveRevision = getProjectDirtyRevision()
     try {
+      setShowSaveMenu(false)
       setError(null)
       setLoading(true)
       setProgress(0)
       setLoadingMessage(packaged ? 'Creating packaged project with all resources...' : 'Preparing project snapshot...')
       setProgress(0)
       
+      let saved = false
       if (packaged) {
-        await downloadPackagedProject(true, chooseFolder)
+        saved = await downloadPackagedProject(true, chooseFolder)
+        if (!saved) return
         setLoadingMessage(chooseFolder ? 'Packaged project saved to selected folder' : 'Packaged project downloaded (ZIP with all resources)')
       } else {
-        await downloadProjectSnapshot(chooseFolder, (progress, message) => {
+        saved = await downloadProjectSnapshot(chooseFolder, (progress, message) => {
           setProgress(progress)
           setLoadingMessage(message)
         })
+        if (!saved) return
         setLoadingMessage(chooseFolder ? 'Project saved to selected folder' : 'Project snapshot downloaded')
       }
       
       setProgress(100)
+      markProjectSavedIfRevisionUnchanged(saveRevision)
     } catch (err) {
       console.error('[Project] Failed to save project:', err)
       setError(err instanceof Error ? err.message : 'Failed to save project.')
@@ -668,6 +755,10 @@ export default function Toolbar() {
     if (!file) {
       return
     }
+    if (!confirmDiscardDirtyProject()) {
+      event.target.value = ''
+      return
+    }
 
     try {
       setError(null)
@@ -678,6 +769,9 @@ export default function Toolbar() {
       setProgress(100)
       setLoadingMessage(`Project "${file.name}" loaded.`)
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return
+      }
       console.error('[Project] Failed to load project:', err)
       setError(err instanceof Error ? err.message : 'Failed to load the selected project file.')
     } finally {
@@ -808,23 +902,11 @@ export default function Toolbar() {
       if (optimizableTextures.length > 0) {
         const totalSizeMB = (optimizableTextures.reduce((sum, t) => sum + t.originalSize, 0) / 1024 / 1024).toFixed(2)
         
-        // Quick diagnostic check for very large files
-        const veryLargeFiles = optimizableTextures.filter(t => t.originalSize > 50 * 1024 * 1024)
-        let diagnosticWarning = ''
-        if (veryLargeFiles.length > 0) {
-          diagnosticWarning = `\n⚠️ WARNING: ${veryLargeFiles.length} very large file(s) detected (>50MB). Processing may be slow or hang.\nConsider using WebP (option 1) instead of KTX2 for faster processing.\n\n`
-        }
-        
-        const formatChoice = prompt(
-          `Found ${optimizableTextures.length} PNG/JPG texture(s) (${totalSizeMB} MB).${diagnosticWarning}` +
-          `Optimize to:\n` +
-          `1. WebP (30-50% smaller, fast, recommended for large files)\n` +
-          `2. KTX2 (50-70% smaller, GPU-optimized, may be slow for large files)\n` +
-          `3. Skip (use original files)\n\n` +
-          `Enter 1, 2, or 3:`,
-          veryLargeFiles.length > 0 ? '1' : '1'
-        )
-        
+        const formatChoice = await new Promise<string>(resolve => {
+          resolveTextureChoice.current = resolve
+          setTextureQuestion('Import ' + optimizableTextures.length + ' texture images (' + totalSizeMB + ' MB).')
+        })
+        if (formatChoice === 'cancel') return
         if (formatChoice === '1' || formatChoice === '2') {
           const format = formatChoice === '1' ? 'webp' : 'ktx2'
           setLoadingMessage(`Optimizing ${optimizableTextures.length} texture(s) to ${format.toUpperCase()}...`)
@@ -862,7 +944,7 @@ export default function Toolbar() {
                 
                 // Preserve relative path
                 const originalRelativePath = (texture.file as any).webkitRelativePath || texture.file.name
-                ;(optimizedFile as any).webkitRelativePath = originalRelativePath
+                setFileRelativePath(optimizedFile, originalRelativePath)
                 
                 textureFileMap.set(texture.file, optimizedFile)
                 
@@ -894,7 +976,7 @@ export default function Toolbar() {
                     )
                     
                     const originalRelativePath = (texture.file as any).webkitRelativePath || texture.file.name
-                    ;(optimizedFile as any).webkitRelativePath = originalRelativePath
+                    setFileRelativePath(optimizedFile, originalRelativePath)
                     
                     textureFileMap.set(texture.file, optimizedFile)
                     const compressionPercent = ((1 - webpResult.optimizedSize / webpResult.originalSize) * 100).toFixed(1)
@@ -925,6 +1007,7 @@ export default function Toolbar() {
         if (['jpg', 'jpeg', 'png', 'tga', 'bmp', 'webp', 'hdr', 'exr', 'ktx2', 'basis', 'bin'].includes(ext || '')) {
           const processedFile = textureFileMap.get(file) || file
           addTextureFile(processedFile)
+          textureFiles.set(file.name, processedFile)
         }
       })
 
@@ -1051,6 +1134,7 @@ export default function Toolbar() {
       }
 
       // Load all model files sequentially with texture files if available
+      const failures: string[] = []
       for (let i = 0; i < modelFiles.length; i++) {
         const modelFile = modelFiles[i]
         setLoadingMessage(`Loading ${modelFile.name} (${i + 1}/${modelFiles.length})...`)
@@ -1066,12 +1150,11 @@ export default function Toolbar() {
           console.log(`✅ Successfully loaded: ${modelFile.name}`)
         } catch (err) {
           console.error(`❌ Failed to load ${modelFile.name}:`, err)
-          // Continue with next file instead of stopping
-          if (i === 0) {
-            // Only show error for first file failure
-            throw err
-          }
+          failures.push(modelFile.name + ': ' + (err instanceof Error ? err.message : String(err)))
         }
+      }
+      if (failures.length) {
+        setError('Imported ' + (modelFiles.length - failures.length) + ' of ' + modelFiles.length + ' models. ' + failures.join('; '))
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load file')
@@ -1320,6 +1403,7 @@ export default function Toolbar() {
               type="text"
               placeholder="Enter model URL..."
               value={url}
+              aria-label="Model URL"
               onChange={(e) => setUrl(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleUrlLoad()}
               className="url-input"
@@ -1331,19 +1415,22 @@ export default function Toolbar() {
         )
       case 'saveProject':
         return (
-          <div style={{ position: 'relative', display: 'inline-block' }}>
+          <div ref={saveMenuRef} style={{ position: 'relative', display: 'inline-block' }}>
             <button
+              ref={saveButtonRef}
               className="toolbar-button"
-              title="Save current project state (click for JSON, right-click for packaged ZIP)"
-              onClick={() => handleSaveProject(false, false)}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                handleSaveProject(true, false)
-              }}
+              title="Choose JSON snapshot or packaged ZIP"
+              onClick={() => setShowSaveMenu((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={showSaveMenu}
+              aria-controls="save-project-menu"
             >
-              💾 Save Project
+              💾 Save Project ▾
             </button>
             <div 
+              id="save-project-menu"
+              role="menu"
+              aria-label="Save project format"
               className="dropdown-menu" 
               style={{ 
                 position: 'absolute', 
@@ -1355,30 +1442,34 @@ export default function Toolbar() {
                 padding: '4px 0',
                 minWidth: '220px',
                 zIndex: 1000,
-                display: 'none',
+                display: showSaveMenu ? 'block' : 'none',
                 marginTop: '4px'
-              }} 
-              onMouseEnter={(e) => { e.currentTarget.style.display = 'block' }} 
-              onMouseLeave={(e) => { e.currentTarget.style.display = 'none' }}
+              }}
             >
+              <small style={{ display: 'block', padding: '4px 16px', maxWidth: 280 }}>
+                JSON supports source files under 50 MiB each and 100 MiB in total. Choose ZIP for larger projects.
+              </small>
               <button
+                role="menuitem"
                 className="toolbar-button"
                 style={{ width: '100%', textAlign: 'left', padding: '8px 16px', background: 'transparent', border: 'none', borderRadius: 0 }}
                 onClick={() => handleSaveProject(false, false)}
-                title="Save project as JSON file to default download folder"
+                title="JSON: source files under 50 MiB each, 100 MiB total. Use project ZIP for larger models."
               >
                 📄 Save Project (JSON)
               </button>
               <button
+                role="menuitem"
                 className="toolbar-button"
                 style={{ width: '100%', textAlign: 'left', padding: '8px 16px', background: 'transparent', border: 'none', borderRadius: 0 }}
                 onClick={() => handleSaveProject(false, true)}
-                title="Save project as JSON file - choose folder location"
+                title="Choose location for JSON. Source files must be under 50 MiB each, 100 MiB total."
               >
                 📁 Save Project (JSON) - Choose Folder
               </button>
               <div style={{ height: '1px', background: 'rgba(255, 255, 255, 0.2)', margin: '4px 0' }} />
               <button
+                role="menuitem"
                 className="toolbar-button"
                 style={{ width: '100%', textAlign: 'left', padding: '8px 16px', background: 'transparent', border: 'none', borderRadius: 0 }}
                 onClick={() => handleSaveProject(true, false)}
@@ -1387,6 +1478,7 @@ export default function Toolbar() {
                 📦 Save Packaged Project (ZIP)
               </button>
               <button
+                role="menuitem"
                 className="toolbar-button"
                 style={{ width: '100%', textAlign: 'left', padding: '8px 16px', background: 'transparent', border: 'none', borderRadius: 0 }}
                 onClick={() => handleSaveProject(true, true)}
@@ -2012,10 +2104,19 @@ export default function Toolbar() {
           )}
         </div>
       </div>
+      <dialog ref={textureDialog} aria-labelledby="texture-import-title"
+        onCancel={(event) => { event.preventDefault(); chooseTextureFormat('cancel') }}>
+        <h2 id="texture-import-title">Texture import</h2>
+        <p>{textureQuestion} Keep the originals or convert them before loading the model.</p>
+        <button type="button" autoFocus onClick={() => chooseTextureFormat('3')}>Use originals</button>
+        <button type="button" onClick={() => chooseTextureFormat('1')}>Convert to WebP</button>
+        <button type="button" onClick={() => chooseTextureFormat('2')}>Convert to KTX2</button>
+        <button type="button" onClick={() => chooseTextureFormat('cancel')}>Cancel import</button>
+      </dialog>
       <input
         ref={projectFileInputRef}
         type="file"
-        accept="application/json"
+        accept="application/json,.json,.zip,application/zip"
         style={{ display: 'none' }}
         onChange={handleProjectFileSelected}
       />
@@ -2025,19 +2126,33 @@ export default function Toolbar() {
           <div className="toolbar-grid" role="group" aria-label="Toolbar sections">
             {MENU_SECTIONS.map((section) => {
               const actions = (menuLayout[section.id] || []).filter((actionId) => actionId !== 'toggleFullscreen')
+              const isCollapsed = Boolean(collapsedSections[section.id])
               const isEmpty = actions.length === 0
               return (
                 <div
                   key={section.id}
-                  className={`toolbar-section-card section-${section.id}`}
+                  className={`toolbar-section-card section-${section.id}${isCollapsed ? ' is-collapsed' : ''}`}
                   role="group"
                   aria-labelledby={`toolbar-section-${section.id}`}
                 >
-                  <div className="toolbar-section-header" id={`toolbar-section-${section.id}`}>
+                  <button
+                    type="button"
+                    className="toolbar-section-header"
+                    id={`toolbar-section-${section.id}`}
+                    aria-expanded={!isCollapsed}
+                    onClick={() =>
+                      setCollapsedSections((current) => ({
+                        ...current,
+                        [section.id]: !current[section.id]
+                      }))
+                    }
+                  >
                     <span>{section.label}</span>
-                  </div>
+                    <span aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
+                  </button>
                   <div
                     className="toolbar-section-body"
+                    style={isCollapsed ? { display: 'none' } : undefined}
                     role="list"
                     onDragOver={(event) => handleSectionDragOver(event, section.id, actions.length)}
                     onDrop={(event) => handleSectionDrop(event, section.id, actions.length)}

@@ -202,11 +202,6 @@ function App() {
     streetsGLGroundZoom,
     streetsGLIframeReloadKey,
     transformMode,
-    fogDensity,
-    rainIntensity,
-    snowIntensity,
-    enableStandaloneWeather,
-    cloudDensity,
     setTransformMode,
     addToUndoStack,
     undo,
@@ -229,20 +224,6 @@ function App() {
     useAppStore.getState().setStreetsGLStartRequestedAt(Date.now())
     window.electronAPI.startStreetsGLServer().catch(() => {})
   }, [streetsGLIframeOverlay])
-
-  // Pin ViewerCanvas once weather effects need it — prevents full remount/freeze in city mode
-  const weatherNeedsViewer =
-    enableStandaloneWeather ||
-    cloudDensity > 0 ||
-    fogDensity > 0 ||
-    rainIntensity > 0 ||
-    snowIntensity > 0
-  const viewerCanvasPinnedRef = useRef(false)
-  if (weatherNeedsViewer) {
-    viewerCanvasPinnedRef.current = true
-  }
-  const showViewerCanvas =
-    renderMode !== 'city' || weatherNeedsViewer || viewerCanvasPinnedRef.current
 
   // Keyboard navigation hook
   useKeyboardNavigation({
@@ -354,6 +335,7 @@ function App() {
       // For now, auto-load is disabled - user can load manually via file picker
       // To enable auto-load: Copy files-upload/Pagani-glb folder to public/files-upload/Pagani-glb/
       // LIFE-1: capture session generation so a remount/project restore during the delay cancels this load
+      if (import.meta.env.VITE_ENABLE_SHOWCASE_AUTOLOAD !== 'true') return
       const autoLoadSessionGeneration = getViewerSessionGeneration()
       setTimeout(async () => {
         // CRITICAL: Don't auto-load if a project is currently being loaded
@@ -605,9 +587,7 @@ function App() {
             showWeatherPanel ? 'with-weather-panel' : ''
           }`}>
             {/* Three.js Viewer - hidden in city mode, visible in product/hybrid */}
-            {showViewerCanvas && (
-              <ViewerCanvas key="viewer-canvas-stable" onViewerReady={handleViewerReady} />
-            )}
+            <ViewerCanvas key="viewer-canvas-stable" onViewerReady={handleViewerReady} />
             {/* Streets GL iframe overlay - the actual Streets GL renderer */}
             <StreetsGLIframeOverlay
               streetsGLIframeOverlay={streetsGLIframeOverlay}

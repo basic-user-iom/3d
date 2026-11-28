@@ -14,7 +14,7 @@ export const MENU_SECTIONS: MenuSectionDefinition[] = [
   { id: 'modeling', label: 'Modeling' },
   { id: 'rendering', label: 'Rendering' },
   { id: 'presentation', label: 'Presentation' },
-  { id: 'developing', label: 'Under consideration' }
+  { id: 'developing', label: 'Advanced' }
 ]
 
 export const createEmptyMenuRowBreaks = (): MenuRowBreaks =>
@@ -78,51 +78,47 @@ export const DEFAULT_MENU_LAYOUT: MenuLayout = {
     'openFolder',
     'saveProject',
     'loadProject',
-    'loadUrl',
-    'toggleRevitConnectionPanel'
+    'loadUrl'
   ],
   modeling: [
     'toggleObjectsPanel',
-    'toggleRoomsPanel',
     'toggleMaterialPanel',
     'toggleTextureManagementPanel',
-    // 'toggleTransformPanel' removed - now in toolbar header
-    // 'toggleShadowPlane' removed - now in toolbar header
-    'toggleOptimizationPanel', // Optimize
-    'togglePrimitivesPanel', // Primitives
-    'togglePolygonDrawingPanel', // Polygons
-    'toggleCubesViewer', // Cubes
-    'toggleOSMGroundV2Panel' // OSM 3D
+    'toggleRoomsPanel'
   ],
   rendering: [
-    'toggleLightingPanel', // Lighting
-    'toggleWeatherPanel', // Weather
-    'togglePathTracer', // Path Trace
-    'toggleRenderingQualityPanel', // Quality
-    'toggleRenderingEffectsPanel', // Effects
-    'toggleEdgeEnhancementPanel', // Edge
-    'toggleSmoothingPanel', // Smooth
-    'togglePointCloudPanel' // Point Cloud
+    'toggleLightingPanel',
+    'toggleWeatherPanel',
+    'toggleRenderingQualityPanel',
+    'toggleRenderingEffectsPanel',
+    'togglePathTracer'
   ],
   presentation: [
-    // 'fitView' removed - now in toolbar header
-    'resetScene', // Reset
-    'screenshot', // Screenshot
-    'toggleCameraViewsPanel', // Camera
-    // 'toggleShortcuts' removed - now in toolbar header
-    'exportPresentation', // Export Web
-    'toggleHotspotsPanel' // Hotspots
+    'resetScene',
+    'screenshot',
+    'toggleCameraViewsPanel',
+    'exportPresentation',
+    'toggleHotspotsPanel'
   ],
   developing: [
-    'resetMenuLayout', // Reset Menu
-    'saveMenuLayout', // Save Menu
-    'toggleTodoPanel', // TODOS
-    'toggleHDRShadowDemoPanel', // HDR Shadow Demo
-    'togglePlacesPanel', // Places
-    'toggleHDRTestPanel', // HDR Tests
-    'toggleShaderEditorPanel', // Shader Demo
-    'toggleShadowSystemTestPanel', // Shadow Tests
-    'toggleAIEnhancementPanel' // AI Enhance
+    'toggleRevitConnectionPanel',
+    'toggleOptimizationPanel',
+    'togglePrimitivesPanel',
+    'togglePolygonDrawingPanel',
+    'toggleCubesViewer',
+    'toggleOSMGroundV2Panel',
+    'toggleEdgeEnhancementPanel',
+    'toggleSmoothingPanel',
+    'togglePointCloudPanel',
+    'resetMenuLayout',
+    'saveMenuLayout',
+    'toggleTodoPanel',
+    'toggleHDRShadowDemoPanel',
+    'togglePlacesPanel',
+    'toggleHDRTestPanel',
+    'toggleShaderEditorPanel',
+    'toggleShadowSystemTestPanel',
+    'toggleAIEnhancementPanel'
   ]
 }
 
